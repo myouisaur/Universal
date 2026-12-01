@@ -2,7 +2,7 @@
 // @name         [Universal] Xiv Media Downloader
 // @namespace    https://github.com/myouisaur/Universal
 // @icon         data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23FF4081'%3E%3Cpath d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 11h3l-4 4-4-4h3V8h2v5z'/%3E%3C/svg%3E
-// @version      34.0
+// @version      35.0
 // @description  Organizes, tracks, and saves categorized media files through a centralized overlay.
 // @author       Xiv
 // @match        *://*/*
@@ -128,12 +128,9 @@
         CLOUD_HISTORY_THROTTLE_MS: 30000,
         CLOUD_DB_THROTTLE_MS: 30000,
         CLOUD_MENU_POLL_MS: 10000,
+        CLOUD_REQUEST_TIMEOUT_MS: 30000,      // per request to the cloud proxy (a GitHub commit can be slow)
+        CLOUD_WRITE_MIN_GAP_MS: 1000,         // pause after each upload so db and history commits never overlap on GitHub
         HISTORY_MAX_DAYS: 99999,
-        // How long an incoming background/cross-tab database sync is held
-        // back after a local edit (link add/edit/delete), so a fetch that
-        // was already in flight can't land with pre-edit data and silently
-        // revert what the user just saved. Manual "Force Sync" bypasses this.
-        DB_LOCAL_WRITE_GUARD_MS: 15000,
 
         // Cross-Tab Ticket Lock (TicketLock / HistoryLock / DialogBroker)
         // Bakery-algorithm-style mutual exclusion: a tab only proceeds once
@@ -171,6 +168,19 @@
         // of applied (e.g. a truncated cloud file or a wiped local store).
         HISTORY_SYNC_MASS_REMOVAL_MIN: 500,
         HISTORY_SYNC_MASS_REMOVAL_RATIO: 0.5,
+
+        // Cross-Device Database Sync (Database / DatabaseMerge)
+        DB_SYNC_MAX_ATTEMPTS: 4,                // fresh download + merge + upload tries per sync (version conflicts and temporary failures)
+        DB_SYNC_MAX_PASSES: 5,                  // cap on back-to-back passes triggered by edits made during a sync
+        DB_SYNC_CONFLICT_RETRY_MS: 300,         // wait before re-merging after another device wrote first
+        DB_SYNC_TRANSIENT_RETRY_BASE_MS: 1000,  // doubles after each temporary failure (1s, 2s, 4s)
+        DB_SYNC_RETRY_LATER_MS: 60000,          // a failed sync tries again by itself after this long...
+        DB_SYNC_RETRY_LATER_MAX: 5,             // ...up to this many times in a row
+        // Circuit breaker, same idea as the history one: pause instead of
+        // applying a sync that would remove this many items AND this share
+        // of one side (e.g. a truncated db.json).
+        DB_SYNC_MASS_REMOVAL_MIN: 300,
+        DB_SYNC_MASS_REMOVAL_RATIO: 0.5,
 
         // Pending Save Ledger (Downloader / SaveLedger)
         // A record is written the instant a save is queued and cleared
@@ -228,7 +238,9 @@
         // Database Local Cache
         DB_URL: 'https://raw.githubusercontent.com/myouisaur/Universal/refs/heads/main/xiv_media_downloader/json/db.json',
         DB_CACHE_KEY: 'xiv_media_dl_db_cache',
-        DB_CACHE_TTL_MS: 12 * 60 * 60 * 1000,
+        // The database as of the last successful sync. The three-way merge
+        // needs it to tell "deleted somewhere" from "added somewhere".
+        DB_BASE_KEY: 'xiv_media_dl_db_base',
 
         // Link Title Autofill — Domain Aliases
         // Maps a URL's extracted domain label (lowercase) to the brand name
@@ -798,6 +810,12 @@
 
         // A 403 can also mean a bad token or missing permission, which is
         // not a rate limit and must not silence sync for an hour.
+        // isTransient = worth retrying shortly (network drop, timeout, 5xx);
+        // isConflict = the file changed under us, so merge again and retry.
+        buildError(message, { isTransient = false, isConflict = false } = {}) {
+            return Object.assign(new Error(message), { isTransient, isConflict });
+        },
+
         handleRateLimit(res) {
             if (res.status !== 403 && res.status !== 429) return false;
             if (res.status === 403 && !JSON.stringify(res.response || '').toLowerCase().includes('rate limit')) return false;
@@ -838,7 +856,7 @@
                     url: this.config.url,
                     headers: this.getHeaders(targetPath),
                     responseType: 'json',
-                    timeout: 15000,
+                    timeout: CONFIG.CLOUD_REQUEST_TIMEOUT_MS,
                     onload: (res) => {
                         if (this.handleRateLimit(res)) return reject(new Error('Rate Limit Hit'));
 
@@ -851,11 +869,11 @@
                         } else if (res.status === 404) {
                             resolve({ data: null, version: null });
                         } else {
-                            reject(new Error(`Proxy fetch failed with status ${res.status}`));
+                            reject(this.buildError(`Proxy fetch failed with status ${res.status}`, { isTransient: res.status >= 500 }));
                         }
                     },
-                    onerror: (err) => reject(err),
-                    ontimeout: () => reject(new Error('Cloud Proxy Request Timeout'))
+                    onerror: () => reject(this.buildError('Network error while contacting the cloud proxy.', { isTransient: true })),
+                    ontimeout: () => reject(this.buildError('Cloud Proxy Request Timeout', { isTransient: true }))
                 });
             });
         },
@@ -863,7 +881,20 @@
         // expectedVersion (optional) makes the worker refuse the write if the
         // file changed since it was read; that rejection carries
         // isConflict = true so the caller can merge again and retry.
+        //
+        // Uploads from db and history go through one queue with a short gap
+        // between them: GitHub rejects commits that overlap on the same
+        // branch, and the two files live in the same repository.
+        _putChain: Promise.resolve(),
         put(targetPath, payloadData, expectedVersion = null) {
+            const result = this._putChain.then(() => this._putNow(targetPath, payloadData, expectedVersion));
+            this._putChain = result
+                .catch(() => {})
+                .then(() => new Promise(resolve => setTimeout(resolve, CONFIG.CLOUD_WRITE_MIN_GAP_MS)));
+            return result;
+        },
+
+        _putNow(targetPath, payloadData, expectedVersion) {
             return new Promise((resolve, reject) => {
                 if (this.isRateLimited()) return reject(new Error('API is currently rate limited.'));
 
@@ -876,7 +907,7 @@
                     headers,
                     data: JSON.stringify(payloadData),
                     responseType: 'json',
-                    timeout: 15000,
+                    timeout: CONFIG.CLOUD_REQUEST_TIMEOUT_MS,
                     onload: (res) => {
                         if (this.handleRateLimit(res)) return reject(new Error('Rate Limit Hit'));
 
@@ -885,15 +916,227 @@
                         } else {
                             let msg = `HTTP ${res.status}`;
                             if (res.response && res.response.error) msg += `: ${res.response.error}`;
-                            const error = new Error(msg);
-                            error.isConflict = res.status === 409;
-                            reject(error);
+                            reject(this.buildError(msg, {
+                                isConflict: res.status === 409 || res.status === 422,
+                                isTransient: res.status >= 500
+                            }));
                         }
                     },
-                    onerror: (err) => reject(err),
-                    ontimeout: () => reject(new Error('Cloud Proxy Upload Timeout'))
+                    onerror: () => reject(this.buildError('Network error while contacting the cloud proxy.', { isTransient: true })),
+                    ontimeout: () => reject(this.buildError('Cloud Proxy Upload Timeout', { isTransient: true }))
                 });
             });
+        }
+    };
+
+    // =========================================================
+    // DATABASE MERGE MODULE (pure logic — no storage, network or DOM)
+    // =========================================================
+    // The same three-way idea as HistoryMerge, applied to db.json's three
+    // parts, always comparing this device ("local"), the cloud copy and the
+    // snapshot from the last successful sync ("base"):
+    //   - groups and members: each group and each (group, member) pair is
+    //     one item
+    //   - links: each link on a person/group is one item, so two devices
+    //     adding different links both keep theirs
+    //   - comments: one text per person/group; if both sides changed the
+    //     same comment, this device's text wins (it is the one being saved)
+    // For every item: in base and still on both sides -> keep; in base but
+    // gone from either side -> deleted/renamed there, so drop it everywhere;
+    // not in base and on either side -> newly added, keep it. Renames are
+    // simply "old item gone + new item added".
+    const DatabaseMerge = {
+        SEP: '\u0000',
+
+        compare(a, b) {
+            return a.localeCompare(b);
+        },
+
+        // Links are identified by what they say, not by position. Missing
+        // fields count as empty so hand-edited entries still match.
+        linkKey(link) {
+            return JSON.stringify([String(link.u ?? ''), String(link.t ?? ''), String(link.n ?? '')]);
+        },
+
+        // Plain view of one db payload:
+        //   groups: Map(group -> Set(members)), links: Map(id -> [link, ...]),
+        //   comments: Map(id -> text)
+        analyze(payload) {
+            const source = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+            const groups = new Map();
+            const links = new Map();
+            const comments = new Map();
+
+            Object.keys(source).forEach(key => {
+                if (key.startsWith('_xiv_')) return;
+                const members = Array.isArray(source[key]) ? source[key] : [];
+                groups.set(key, new Set(members.filter(member => typeof member === 'string')));
+            });
+
+            const rawLinks = source._xiv_links && typeof source._xiv_links === 'object' ? source._xiv_links : {};
+            Object.keys(rawLinks).forEach(id => {
+                const seen = new Set();
+                const list = [];
+                (Array.isArray(rawLinks[id]) ? rawLinks[id] : []).forEach(link => {
+                    if (!link || typeof link !== 'object') return;
+                    const key = this.linkKey(link);
+                    if (seen.has(key)) return;
+                    seen.add(key);
+                    list.push(link);
+                });
+                if (list.length > 0) links.set(id, list);
+            });
+
+            const rawComments = source._xiv_comments && typeof source._xiv_comments === 'object' ? source._xiv_comments : {};
+            Object.keys(rawComments).forEach(id => {
+                if (typeof rawComments[id] === 'string' && rawComments[id].trim()) comments.set(id, rawComments[id]);
+            });
+
+            return { groups, links, comments };
+        },
+
+        // Every item as a string, used to count what a merge would remove.
+        itemSet(analysis) {
+            const items = new Set();
+            analysis.groups.forEach((members, group) => {
+                items.add(['g', group].join(this.SEP));
+                members.forEach(member => items.add(['m', group, member].join(this.SEP)));
+            });
+            analysis.links.forEach((list, id) => {
+                list.forEach(link => items.add(['l', id, this.linkKey(link)].join(this.SEP)));
+            });
+            analysis.comments.forEach((text, id) => items.add(['c', id].join(this.SEP)));
+            return items;
+        },
+
+        countMissing(fromItems, mergedItems) {
+            let missing = 0;
+            fromItems.forEach(item => {
+                if (!mergedItems.has(item)) missing++;
+            });
+            return missing;
+        },
+
+        // Order-insensitive for groups/members/ids (devices may sort
+        // differently), order-sensitive for the links of one person.
+        canonical(analysis) {
+            const groups = Array.from(analysis.groups.keys()).sort().map(group => [group, Array.from(analysis.groups.get(group)).sort()]);
+            const links = Array.from(analysis.links.keys()).sort().map(id => [id, analysis.links.get(id).map(link => this.linkKey(link))]);
+            const comments = Array.from(analysis.comments.keys()).sort().map(id => [id, analysis.comments.get(id)]);
+            return JSON.stringify([groups, links, comments]);
+        },
+
+        merge(local, cloud, base) {
+            const keep = (inLocal, inCloud, inBase) => (inBase ? (inLocal && inCloud) : (inLocal || inCloud));
+            const has = (analysis, group, member) => !!(analysis && analysis.groups.has(group) && analysis.groups.get(group).has(member));
+
+            // Groups and members
+            const groups = new Map();
+            const ensureGroup = group => {
+                if (!groups.has(group)) groups.set(group, new Set());
+                return groups.get(group);
+            };
+            new Set([...local.groups.keys(), ...cloud.groups.keys()]).forEach(group => {
+                const inBase = !!base && base.groups.has(group);
+                if (keep(local.groups.has(group), cloud.groups.has(group), inBase)) ensureGroup(group);
+
+                const members = new Set([...(local.groups.get(group) || []), ...(cloud.groups.get(group) || [])]);
+                members.forEach(member => {
+                    if (keep(has(local, group, member), has(cloud, group, member), has(base, group, member))) {
+                        // A new member keeps its group alive: adding to a group
+                        // someone else just deleted wins over the delete.
+                        ensureGroup(group).add(member);
+                    }
+                });
+            });
+
+            // Links
+            const links = new Map();
+            new Set([...cloud.links.keys(), ...local.links.keys()]).forEach(id => {
+                const localList = local.links.get(id) || [];
+                const cloudList = cloud.links.get(id) || [];
+                const baseKeys = new Set((base && base.links.get(id) ? base.links.get(id) : []).map(link => this.linkKey(link)));
+                const localByKey = new Map(localList.map(link => [this.linkKey(link), link]));
+                const cloudByKey = new Map(cloudList.map(link => [this.linkKey(link), link]));
+
+                const kept = new Set();
+                new Set([...localByKey.keys(), ...cloudByKey.keys()]).forEach(key => {
+                    if (keep(localByKey.has(key), cloudByKey.has(key), !!base && baseKeys.has(key))) kept.add(key);
+                });
+                if (kept.size === 0) return;
+
+                // Order: the cloud's sequence first, so every device ends up
+                // showing the same list. A link only this device has goes to
+                // the end when it is last here too (a newly added link), and
+                // otherwise next to its neighbours here (an edit made in
+                // place stays where the user put it).
+                const ordered = cloudList.filter(link => kept.has(this.linkKey(link)));
+                const indexOfKey = key => ordered.findIndex(link => this.linkKey(link) === key);
+                localList.forEach((link, index) => {
+                    const key = this.linkKey(link);
+                    if (!kept.has(key) || indexOfKey(key) !== -1) return;
+
+                    let insertAt = ordered.length;
+                    if (index < localList.length - 1) {
+                        for (let before = index - 1; before >= 0; before--) {
+                            const found = indexOfKey(this.linkKey(localList[before]));
+                            if (found !== -1) { insertAt = found + 1; break; }
+                        }
+                        if (insertAt === ordered.length) {
+                            for (let after = index + 1; after < localList.length; after++) {
+                                const found = indexOfKey(this.linkKey(localList[after]));
+                                if (found !== -1) { insertAt = found; break; }
+                            }
+                        }
+                    }
+                    ordered.splice(insertAt, 0, link);
+                });
+                links.set(id, ordered);
+            });
+
+            // Comments
+            const comments = new Map();
+            new Set([...cloud.comments.keys(), ...local.comments.keys()]).forEach(id => {
+                const localText = local.comments.get(id);
+                const cloudText = cloud.comments.get(id);
+                const baseText = base ? base.comments.get(id) : undefined;
+                let text;
+                if (localText === cloudText) text = localText;
+                else if (base && localText === baseText) text = cloudText;
+                else text = localText !== undefined || !base ? localText : cloudText;
+                if (text !== undefined) comments.set(id, text);
+            });
+
+            return this.finalize({ groups, links, comments });
+        },
+
+        // Drops links/comments whose person or group no longer exists, so a
+        // deleted member never leaves entries behind.
+        finalize(analysis) {
+            const isValidId = id => {
+                if (id.startsWith('group::')) return analysis.groups.has(id.slice('group::'.length));
+                if (!id.startsWith('member::')) return false;
+                const rest = id.slice('member::'.length);
+                const separatorIndex = rest.indexOf('::');
+                if (separatorIndex === -1) return false;
+                const members = analysis.groups.get(rest.slice(0, separatorIndex));
+                return !!members && members.has(rest.slice(separatorIndex + 2));
+            };
+            const links = new Map(Array.from(analysis.links).filter(([id]) => isValidId(id)));
+            const comments = new Map(Array.from(analysis.comments).filter(([id]) => isValidId(id)));
+            return { groups: analysis.groups, links, comments };
+        },
+
+        // Back to the db.json shape: groups A-Z with members A-Z, then the
+        // link and comment tables.
+        toPayload(analysis) {
+            const payload = {};
+            Array.from(analysis.groups.keys()).sort((a, b) => this.compare(a, b)).forEach(group => {
+                payload[group] = Array.from(analysis.groups.get(group)).sort((a, b) => this.compare(a, b));
+            });
+            payload._xiv_links = Object.fromEntries(analysis.links);
+            payload._xiv_comments = Object.fromEntries(analysis.comments);
+            return payload;
         }
     };
 
@@ -908,14 +1151,20 @@
         isLoaded: false,
         isLoading: false,
         _lastCloudFetch: 0,
-        _lastLocalWriteAt: 0,
-        _saveQueue: Promise.resolve(),
+        _syncInFlight: null,
+        _syncRerunRequested: false,
+        _lastSyncError: '',
+        _retryLaterTimer: null,
+        _retryLaterCount: 0,
+        _localUntrusted: false,   // true when local data could not be loaded, so it must not be treated as "deleted everything"
+        _foregroundPullBound: false,
 
         async init() {
             this.isLoading = true;
             if (UI.overlay) UI.updateListData(UI.searchInput ? UI.searchInput.value.toLowerCase().trim() : '', { preserveScroll: true, selectFirst: false });
 
             this.setupCrossTabSync();
+            this.setupForegroundPull();
 
             try {
                 const cached = this.getCache();
@@ -928,6 +1177,9 @@
                     const freshData = await this.fetch();
                     this.setCache(freshData);
                     this.processData(freshData);
+                    // Freshly downloaded data IS the cloud copy, so it is
+                    // also the starting snapshot for future merges.
+                    if (CloudAPI.isValid()) this._writeBase(freshData);
                     this.isLoaded = true;
                     this.isLoading = false;
                 }
@@ -935,6 +1187,7 @@
                 Logger.error('Failed to initialize database', e);
                 if (!this.data || Object.keys(this.data).length === 0) {
                     this.processData({});
+                    this._localUntrusted = true;
                     this.isLoaded = true;
                     this.isLoading = false;
                 }
@@ -955,7 +1208,6 @@
                 const cacheStr = GM_getValue(CONFIG.DB_CACHE_KEY, null);
                 if (!cacheStr) return null;
                 const cacheObj = JSON.parse(cacheStr);
-                if (Date.now() - cacheObj.timestamp > CONFIG.DB_CACHE_TTL_MS) return null;
                 return cacheObj.data;
             } catch (e) {
                 return null;
@@ -971,29 +1223,28 @@
         },
 
         fetchBackground() {
+            if (CloudAPI.isValid()) {
+                this.fetchCloudBackground(true).catch(() => Logger.warn('Background database update failed.'));
+                return;
+            }
+            // Read-only mode (no credentials): nothing can be edited here, so
+            // the public copy simply replaces the cached one.
             this.fetch()
                 .then(data => {
-                    if (this._isWithinLocalWriteGuard()) {
-                        Logger.info('Skipped background DB refresh — recent local edit still settling.');
-                        return;
-                    }
                     this.setCache(data);
                     this.processData(data);
                 })
                 .catch(() => Logger.warn('Background database update failed.'));
         },
 
-        // Instant same-device sync: when another tab writes a fresh DB cache
-        // (e.g. after its own background poll pulls newer data), pick it up
-        // immediately instead of waiting for this tab's own next poll.
+        // Instant same-device sync: when another tab writes the on-device
+        // copy (an edit, or a sync result), pick it up immediately instead
+        // of waiting for this tab's own next poll. Every edit is saved to
+        // that copy straight away, so it always holds the latest state.
         setupCrossTabSync() {
             if (typeof GM_addValueChangeListener !== 'function') return;
             GM_addValueChangeListener(CONFIG.DB_CACHE_KEY, (key, oldValue, newValue, remote) => {
                 if (!remote) return;
-                if (this._isWithinLocalWriteGuard()) {
-                    Logger.info('Skipped cross-tab DB sync — recent local edit still settling.');
-                    return;
-                }
                 try {
                     const cacheObj = JSON.parse(newValue || 'null');
                     if (cacheObj && cacheObj.data) {
@@ -1006,33 +1257,31 @@
             });
         },
 
-        // Throttled remote pull used for cross-device sync, mirroring
-        // Storage.fetchCloudBackground(). Only re-renders when the fetched
-        // data actually differs from what's cached, so it never disrupts an
-        // in-progress edit or scroll position for no reason.
+        // Pulls when the tab comes back into view, so a device that sat in
+        // the background catches up right away instead of on the next poll
+        // (the polling timers only run while the panel is open).
+        setupForegroundPull() {
+            if (this._foregroundPullBound) return;
+            this._foregroundPullBound = true;
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState !== 'visible') return;
+                this.fetchCloudBackground();
+                Storage.fetchCloudBackground().catch(() => { /* already logged by Storage */ });
+            });
+        },
+
+        // Throttled sync used for cross-device updates, mirroring
+        // Storage.fetchCloudBackground(). Because every sync merges instead
+        // of replacing, it is safe at any moment, even mid-edit.
         async fetchCloudBackground(force = false) {
             if (!CloudAPI.isValid() || CloudAPI.isRateLimited()) return;
             if (!force && Date.now() - this._lastCloudFetch < CONFIG.CLOUD_DB_THROTTLE_MS) return;
-            if (!force && this._isWithinLocalWriteGuard()) return;
             this._lastCloudFetch = Date.now();
 
             try {
-                const cloudData = await CloudAPI.fetch(CONFIG.GITHUB_DB_PATH);
-                if (!cloudData) return;
-
-                const cachedRaw = GM_getValue(CONFIG.DB_CACHE_KEY, null);
-                let cachedData = null;
-                try { cachedData = cachedRaw ? JSON.parse(cachedRaw).data : null; } catch (e) { /* treat as changed */ }
-
-                const isChanged = JSON.stringify(cachedData) !== JSON.stringify(cloudData);
-                if (isChanged || force) {
-                    this.setCache(cloudData);
-                    this.processData(cloudData);
-                    if (UI.overlay) UI.refreshDatabaseView();
-                }
+                await this._sync();
             } catch (e) {
                 if (force) throw e;
-                Logger.warn(`Background database sync failure: ${e.message}`);
             }
         },
 
@@ -1046,7 +1295,7 @@
                     method: 'GET',
                     url: CONFIG.DB_URL,
                     responseType: 'json',
-                    timeout: 15000,
+                    timeout: CONFIG.CLOUD_REQUEST_TIMEOUT_MS,
                     onload: (res) => {
                         if (res.status >= 200 && res.status < 300) {
                             let responseData = res.response;
@@ -1066,52 +1315,234 @@
             });
         },
 
-        // Marks "we just changed local data" so any background/cross-tab
-        // sync that was already in flight (and would otherwise land with
-        // stale pre-edit data) gets held back instead of silently
-        // overwriting the edit. See DB_LOCAL_WRITE_GUARD_MS.
-        _touchLocalWrite() {
-            this._lastLocalWriteAt = Date.now();
-        },
-
-        // Writes the current in-memory state to the local Tampermonkey DB
-        // cache right away, independent of whether a cloud push succeeds.
-        // Without this, a rename/add/delete only reaches the local cache as
-        // a side effect of saveCloud() — so a failed/skipped cloud sync
-        // (no token, offline, rate-limited) would leave the on-disk cache
-        // stale until the next successful network fetch.
+        // Saves the current in-memory state to the on-device copy right away,
+        // independent of any upload, so an edit survives a failed upload, a
+        // closed tab or being offline. It stays pending until a sync pushes it.
         _persistLocalCache() {
-            this.setCache({ ...this.data, _xiv_links: this.metaLinks, _xiv_comments: this.metaComments });
+            this.setCache(this._buildPayload());
         },
 
-        _isWithinLocalWriteGuard() {
-            return (Date.now() - this._lastLocalWriteAt) < CONFIG.DB_LOCAL_WRITE_GUARD_MS;
+        _buildPayload() {
+            return { ...this.data, _xiv_links: this.metaLinks, _xiv_comments: this.metaComments };
         },
 
-        // Overlapping saveCloud() calls (e.g. adding two links back-to-back
-        // before the first request finishes) are chained through this queue
-        // instead of firing independently, so they always resolve in the
-        // order they were triggered. Each turn reads this.data/metaLinks
-        // fresh at execution time rather than from a snapshot taken at call
-        // time, so whichever save runs last always uploads the true latest
-        // state — an older, slower request can no longer complete after a
-        // newer one and clobber it.
+        // ── Cloud sync ───────────────────────────────────────────────
+        // Every sync is pull -> merge -> (push if anything differs), exactly
+        // like the history sync. Nothing here replaces local data wholesale:
+        // edits are merged piece by piece (see DatabaseMerge), so a device
+        // can never overwrite another device's changes, a stale pull can
+        // never revert a fresh edit, and a failed upload loses nothing
+        // (the edit stays on this device and goes out on the next sync).
+        // The push carries the version it was merged against; if the cloud
+        // copy changed in the meantime the worker rejects it and the cycle
+        // runs again on fresh data.
+        _readBase() {
+            try {
+                const raw = GM_getValue(CONFIG.DB_BASE_KEY, null);
+                if (!raw) return null;
+                const parsed = JSON.parse(raw);
+                return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+            } catch (e) {
+                Logger.warn('The database sync snapshot was unreadable and will be rebuilt on the next sync.');
+                return null;
+            }
+        },
+
+        _writeBase(payload) {
+            GM_setValue(CONFIG.DB_BASE_KEY, JSON.stringify(payload));
+        },
+
         async saveCloud() {
             if (!CloudAPI.isValid()) throw new Error('Cloud credentials missing.');
+            await this._sync();
+        },
 
-            const runSave = async () => {
-                const payload = { ...this.data, _xiv_links: this.metaLinks, _xiv_comments: this.metaComments };
-                await CloudAPI.put(CONFIG.GITHUB_DB_PATH, payload);
-                this.setCache(payload);
-                this._touchLocalWrite();
+        // Overlapping requests share one run. A request that arrives while a
+        // run is in flight asks for one more pass, because the run may have
+        // read this device's data before the new edit landed.
+        _sync() {
+            if (this._syncInFlight) {
+                this._syncRerunRequested = true;
+                return this._syncInFlight;
+            }
+            this._syncInFlight = this._runSyncPasses().finally(() => {
+                this._syncInFlight = null;
+            });
+            return this._syncInFlight;
+        },
+
+        async _runSyncPasses() {
+            let passes = 0;
+            try {
+                // Never merge before local data has loaded: an empty
+                // in-memory copy would look like "everything was deleted".
+                await this.waitForLoad();
+                do {
+                    this._syncRerunRequested = false;
+                    passes++;
+                    await this._syncOnce();
+                } while (this._syncRerunRequested && passes < CONFIG.DB_SYNC_MAX_PASSES);
+                this._lastSyncError = '';
+                this._retryLaterCount = 0;
+            } catch (e) {
+                if (e.message !== this._lastSyncError) Logger.warn(`Database sync did not finish: ${e.message}`);
+                this._lastSyncError = e.message;
+                if (!e.noRetry) this._scheduleRetryLater();
+                throw e;
+            }
+        },
+
+        // After a failed sync (offline, server trouble) try again later on
+        // its own, a few times, so a pending edit does not sit unsent until
+        // the next time the panel is opened.
+        _scheduleRetryLater() {
+            if (this._retryLaterTimer || this._retryLaterCount >= CONFIG.DB_SYNC_RETRY_LATER_MAX) return;
+            this._retryLaterCount++;
+            this._retryLaterTimer = setTimeout(() => {
+                this._retryLaterTimer = null;
+                this._sync().catch(() => { /* already logged by _runSyncPasses */ });
+            }, CONFIG.DB_SYNC_RETRY_LATER_MS);
+        },
+
+        // One sync cycle, retried on version conflicts and on temporary
+        // failures (network drop, timeout, server error) with a short
+        // backoff. Every retry starts again from a fresh download, which
+        // also makes it safe if an "failed" upload had actually gone through.
+        async _syncOnce() {
+            let lastTransientError = null;
+            for (let attempt = 1; attempt <= CONFIG.DB_SYNC_MAX_ATTEMPTS; attempt++) {
+                let delayMs = CONFIG.DB_SYNC_CONFLICT_RETRY_MS;
+                try {
+                    if (await this._attemptSync()) return;
+                    Logger.info('Cloud database changed while syncing — merging again with the newer copy.');
+                } catch (e) {
+                    if (!e.isTransient) throw e;
+                    lastTransientError = e;
+                    delayMs = CONFIG.DB_SYNC_TRANSIENT_RETRY_BASE_MS * (2 ** (attempt - 1));
+                }
+                if (attempt < CONFIG.DB_SYNC_MAX_ATTEMPTS) await new Promise(resolve => setTimeout(resolve, delayMs));
+            }
+
+            if (lastTransientError) {
+                throw new Error(`Could not reach the cloud (${lastTransientError.message}). Your changes are saved on this device and will sync later.`);
+            }
+            throw new Error('The cloud database kept changing while syncing. It will retry automatically.');
+        },
+
+        // Returns true when finished, false when the push lost a version
+        // race and the whole cycle should run again.
+        async _attemptSync() {
+            const cloud = await CloudAPI.fetchVersioned(CONFIG.GITHUB_DB_PATH);
+            const cloudFileMissing = cloud.data === null;
+            if (!cloudFileMissing && (typeof cloud.data !== 'object' || Array.isArray(cloud.data))) {
+                const error = new Error('The cloud database file is not in the expected format, so sync was skipped to protect your data.');
+                error.noRetry = true;
+                throw error;
+            }
+
+            const plan = this._planMerge(cloud.data, cloudFileMissing);
+            if (plan.blockedReason) {
+                const error = new Error(plan.blockedReason);
+                error.noRetry = true;
+                throw error;
+            }
+
+            if (plan.needsPush) {
+                try {
+                    await CloudAPI.put(CONFIG.GITHUB_DB_PATH, DatabaseMerge.toPayload(plan.merged), cloud.version);
+                } catch (e) {
+                    if (e && e.isConflict) return false;
+                    throw e;
+                }
+            }
+
+            this._commitMerge(plan);
+            return true;
+        },
+
+        // Works on a snapshot of this device's data, because the live
+        // objects keep changing while the network calls run.
+        _planMerge(cloudData, cloudFileMissing) {
+            const local = DatabaseMerge.analyze(JSON.parse(JSON.stringify(this._buildPayload())));
+            const cloud = DatabaseMerge.analyze(cloudData);
+            // Without a snapshot (first sync on this device, or this device's
+            // data could not be loaded) nothing can be called a deletion, so
+            // the cloud copy is the starting point. A missing cloud file is
+            // not "everything was deleted" either: this device's data is kept.
+            const baseSnapshot = cloudFileMissing || this._localUntrusted ? null : this._readBase();
+            const base = baseSnapshot ? DatabaseMerge.analyze(baseSnapshot) : null;
+
+            let merged;
+            if (cloudFileMissing) merged = DatabaseMerge.finalize(local);
+            else if (!base) merged = DatabaseMerge.finalize(cloud);
+            else merged = DatabaseMerge.merge(local, cloud, base);
+
+            return {
+                local,
+                cloud,
+                merged,
+                baseCanonical: base ? DatabaseMerge.canonical(base) : null,
+                // Taking the cloud copy as the starting point (first sync or an
+                // explicit reset) is the intended outcome, not a risk.
+                blockedReason: base ? this._massRemovalReason(local, cloud, merged) : '',
+                needsPush: cloudFileMissing
+                    ? merged.groups.size > 0
+                    : DatabaseMerge.canonical(merged) !== DatabaseMerge.canonical(cloud)
             };
+        },
 
-            const queued = this._saveQueue.then(runSave, runSave);
-            // Keep the queue chain alive even if this turn fails, without
-            // turning that failure into an unhandled rejection — the
-            // caller still gets the real rejection via the returned promise.
-            this._saveQueue = queued.catch(() => {});
-            return queued;
+        // Circuit breaker: a truncated cloud file or an empty local store
+        // would otherwise look like "delete almost everything" and spread.
+        _massRemovalReason(local, cloud, merged) {
+            const mergedItems = DatabaseMerge.itemSet(merged);
+            const isMass = (removed, total) =>
+                removed >= CONFIG.DB_SYNC_MASS_REMOVAL_MIN &&
+                total > 0 && removed / total >= CONFIG.DB_SYNC_MASS_REMOVAL_RATIO;
+            const advice = 'If this is intended, edit db.json on GitHub and press "Reset Database from Cloud" in Settings on each device.';
+
+            const localItems = DatabaseMerge.itemSet(local);
+            const removedHere = DatabaseMerge.countMissing(localItems, mergedItems);
+            if (isMass(removedHere, localItems.size)) {
+                return `Sync paused to protect your data: the cloud copy would remove ${removedHere} of ${localItems.size} database items from this device. ${advice}`;
+            }
+            const cloudItems = DatabaseMerge.itemSet(cloud);
+            const removedFromCloud = DatabaseMerge.countMissing(cloudItems, mergedItems);
+            if (isMass(removedFromCloud, cloudItems.size)) {
+                return `Sync paused to protect your data: this device would remove ${removedFromCloud} of ${cloudItems.size} database items from the cloud. ${advice}`;
+            }
+            return '';
+        },
+
+        // Accepts the cloud copy as-is: forgets the sync snapshot so the
+        // next sync starts from the cloud database. Anything not yet
+        // uploaded from this device is dropped.
+        resetFromCloud() {
+            GM_deleteValue(CONFIG.DB_BASE_KEY);
+            return this.fetchCloudBackground(true);
+        },
+
+        // Applies the merge result here and records it as the new base.
+        // Edits made on this device while the network calls were running
+        // are layered back on top (a second three-way merge, using the
+        // plan-time snapshot as its base), then go out in one more pass.
+        // Runs without awaiting anything, so no edit can slip in halfway.
+        _commitMerge(plan) {
+            const current = DatabaseMerge.analyze(this._buildPayload());
+            const final = DatabaseMerge.merge(current, plan.merged, plan.local);
+            const finalCanonical = DatabaseMerge.canonical(final);
+
+            if (finalCanonical !== DatabaseMerge.canonical(current)) {
+                this.processData(DatabaseMerge.toPayload(final));
+                this._persistLocalCache();
+                if (UI.overlay) UI.refreshDatabaseView();
+            }
+
+            if (plan.baseCanonical !== DatabaseMerge.canonical(plan.merged)) {
+                this._writeBase(DatabaseMerge.toPayload(plan.merged));
+            }
+            this._localUntrusted = false;
+
+            if (finalCanonical !== DatabaseMerge.canonical(plan.merged)) this._syncRerunRequested = true;
         },
 
         processData(data) {
@@ -1241,7 +1672,7 @@
             } else {
                 delete this.metaComments[id];
             }
-            this._touchLocalWrite();
+            this._persistLocalCache();
         },
 
         // Same search convention as linksMatchSearch — searchVal is expected
@@ -1270,13 +1701,13 @@
         addLink(id, url, title, notes) {
             if (!this.metaLinks[id]) this.metaLinks[id] = [];
             this.metaLinks[id].push({ u: Utils.stripTrailingSlash(url.trim()), t: title.trim(), n: (notes || '').trim() });
-            this._touchLocalWrite();
+            this._persistLocalCache();
         },
 
         editLink(id, index, url, title, notes) {
             if (this.metaLinks[id] && this.metaLinks[id][index]) {
                 this.metaLinks[id][index] = { u: Utils.stripTrailingSlash(url.trim()), t: title.trim(), n: (notes || '').trim() };
-                this._touchLocalWrite();
+                this._persistLocalCache();
             }
         },
 
@@ -1284,7 +1715,7 @@
             if (this.metaLinks[id]) {
                 this.metaLinks[id].splice(index, 1);
                 if (this.metaLinks[id].length === 0) delete this.metaLinks[id];
-                this._touchLocalWrite();
+                this._persistLocalCache();
             }
         },
 
@@ -1304,7 +1735,6 @@
             const normalized = groupName.trim();
             if (!normalized || this.data[normalized]) return false;
             this.data[normalized] = [];
-            this._touchLocalWrite();
             this._persistLocalCache();
 
             const payload = { ...this.data, _xiv_links: this.metaLinks, _xiv_comments: this.metaComments };
@@ -1331,7 +1761,6 @@
             const members = this.data[groupName];
             this._purgeGroupMeta(groupName, members);
             delete this.data[groupName];
-            this._touchLocalWrite();
             this._persistLocalCache();
 
             const payload = { ...this.data, _xiv_links: this.metaLinks, _xiv_comments: this.metaComments };
@@ -1345,7 +1774,6 @@
             this.data[normalized] = this.data[oldName];
             delete this.data[oldName];
             this._migrateGroupLinks(oldName, normalized);
-            this._touchLocalWrite();
             this._persistLocalCache();
 
             const payload = { ...this.data, _xiv_links: this.metaLinks, _xiv_comments: this.metaComments };
@@ -1358,7 +1786,7 @@
             if (!this.data[groupName] || !normalized || this.data[groupName].includes(normalized)) return false;
             this.data[groupName].push(normalized);
             this.data[groupName].sort((a, b) => a.localeCompare(b));
-            this._touchLocalWrite();
+            this._persistLocalCache();
             return true;
         },
 
@@ -1375,7 +1803,6 @@
             const memberId = `member::${groupName}::${memberName}`;
             delete this.metaLinks[memberId];
             delete this.metaComments[memberId];
-            this._touchLocalWrite();
             this._persistLocalCache();
             return true;
         },
@@ -1402,7 +1829,6 @@
                 this.metaComments[newId] = this.metaComments[oldId];
                 delete this.metaComments[oldId];
             }
-            this._touchLocalWrite();
             this._persistLocalCache();
             return true;
         }
@@ -6019,7 +6445,7 @@
             // --- Maintenance ---
             const maintenanceGroup = this._createSettingsSectionGroup(
                 'Maintenance',
-                'Clear Local History wipes only this device\'s local copy — GitHub is untouched, and the next automatic sync repopulates it.'
+                'Clear Local History wipes only this device\'s local copy — GitHub is untouched, and the next automatic sync repopulates it. Reset Database from Cloud makes this device\'s database match GitHub.'
             );
 
             const clearHistoryBtn = document.createElement('button');
@@ -6032,6 +6458,24 @@
                 this.showToast('Local history cleared.');
             };
             maintenanceGroup.appendChild(clearHistoryBtn);
+
+            const resetDbBtn = document.createElement('button');
+            resetDbBtn.className = `${CONFIG.UI_PREFIX}-settings-utility-btn`;
+            resetDbBtn.textContent = 'Reset Database from Cloud';
+            resetDbBtn.onclick = () => {
+                if (!CloudAPI.isValid()) {
+                    this.showToast('Configure your credentials in Settings first.', 'error');
+                    return;
+                }
+                if (!confirm('This replaces this device\'s database with the copy on GitHub. Changes from this device that have not uploaded yet are lost. Continue?')) return;
+                Database.resetFromCloud()
+                    .then(() => {
+                        this.updateListData(this.searchInput ? this.searchInput.value.toLowerCase().trim() : '');
+                        this.showToast('Database reset from cloud.');
+                    })
+                    .catch(e => this.showToast(`Reset failed: ${e.message}`, 'error'));
+            };
+            maintenanceGroup.appendChild(resetDbBtn);
 
             const diagnosticsBtn = document.createElement('button');
             diagnosticsBtn.className = `${CONFIG.UI_PREFIX}-settings-utility-btn`;
@@ -7587,6 +8031,7 @@
             addRow('History entries', String(historyCount));
             addRow('History size (local)', Utils.formatBytes(historySizeBytes));
             addRow('History sync status', Storage._lastSyncError || 'OK');
+            addRow('Database sync status', Database._lastSyncError || 'OK');
 
             addSectionTitle('Recent Issues');
             if (Logger._recentIssues.length === 0) {
@@ -8276,7 +8721,7 @@
             if (this.overlay) return;
             if (CloudAPI.isValid() && !CloudAPI.isRateLimited()) {
                 Storage.fetchCloudBackground(true).catch(e => Logger.warn(`History sync did not finish: ${e.message}`));
-                Database.fetchCloudBackground(true);
+                Database.fetchCloudBackground(true).catch(e => Logger.warn(`Database sync did not finish: ${e.message}`));
             }
 
             if (!Database.isLoaded) {
@@ -8369,7 +8814,7 @@
             Shortcuts.init();
 
             if (this.isSilentMode) {
-                Logger.info('Initialized Silent Cloud Worker v34.0');
+                Logger.info('Initialized Silent Cloud Worker v35.0');
                 return;
             }
 
@@ -8387,7 +8832,7 @@
                     Database.fetchCloudBackground();
                 }
             }, CONFIG.CLOUD_HISTORY_THROTTLE_MS);
-            Logger.info('Initialized Xiv Media Downloader v34.0');
+            Logger.info('Initialized Xiv Media Downloader v35.0');
         },
 
         isDirectMediaPage() {
