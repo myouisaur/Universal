@@ -367,7 +367,8 @@
     "Roxie Smith",
     "Shamel Leask",
     "Tae Eunchae",
-    "Xyriel Manabat"
+    "Xyriel Manabat",
+    "Zeinab Harake"
   ],
   "CHECKMATE": [
     "Sieun",
@@ -4552,6 +4553,18 @@
         "u": "https://www.facebook.com/100008971775059",
         "t": "Facebook",
         "n": "100008971775059"
+      }
+    ],
+    "member::celeb::Zeinab Harake": [
+      {
+        "u": "https://www.youtube.com/@ZeinabHarakeVlogs/videos",
+        "t": "YouTube",
+        "n": "@ZeinabHarakeVlogs"
+      },
+      {
+        "u": "https://www.instagram.com/zeinab_harake",
+        "t": "Instagram",
+        "n": "zeinab_harake"
       }
     ]
   },
