@@ -2,7 +2,7 @@
 // @name         [Universal] Xiv Media Downloader
 // @namespace    https://github.com/myouisaur/Universal
 // @icon         data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23FF4081'%3E%3Cpath d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 11h3l-4 4-4-4h3V8h2v5z'/%3E%3C/svg%3E
-// @version      35.1
+// @version      35.2
 // @description  Organizes, tracks, and saves categorized media files through a centralized overlay.
 // @author       Xiv
 // @match        *://*/*
@@ -5341,7 +5341,7 @@
             }
 
             const itemHeight = CONFIG.VIRTUAL_ITEM_HEIGHT;
-            panelObj.inner.style.height = `${totalItems * itemHeight}px`;
+            panelObj.inner.style.height = this._virtualInnerHeight(totalItems);
 
             const scrollTop = panelObj.container.scrollTop;
             const contHeight = panelObj.cachedHeight || 400;
@@ -6234,7 +6234,7 @@
             }
 
             const itemHeight = CONFIG.VIRTUAL_ITEM_HEIGHT;
-            this.cartListInner.style.height = `${totalItems * itemHeight}px`;
+            this.cartListInner.style.height = this._virtualInnerHeight(totalItems);
 
             const scrollTop = this.cartList.scrollTop;
             const contHeight = this.cachedCartHeight || 400;
@@ -7455,7 +7455,7 @@
             // rendered, each placed via transform at its fixed slot position.
             const itemHeight = CONFIG.VIRTUAL_ITEM_HEIGHT;
             const totalItems = sortedLinks.length;
-            this.linksListInner.style.height = `${totalItems * itemHeight}px`;
+            this.linksListInner.style.height = this._virtualInnerHeight(totalItems);
 
             const scrollTop = this.linksContainer.scrollTop;
             const containerHeight = this.linksCachedHeight || 400;
@@ -7537,6 +7537,30 @@
             this.refreshLinkTitleSuggestions();
         },
 
+        // Height of a virtual list's scrollable area. Every list is shown
+        // in a window that is a whole number of rows minus
+        // VIRTUAL_LIST_CLIP_SAFETY_PX tall (see the ResizeObserver), so the
+        // scrollable area is made that much shorter than its rows too. That
+        // puts the END of the scroll range exactly on a row boundary, like
+        // the start: the mouse wheel moves 100px (two whole rows) per notch,
+        // so every stop then leaves each row in a slot another row already
+        // occupied, and scrolling reads as the text changing while the
+        // panels stay put. With the full row height, the last stop was
+        // always 2px off the grid and every panel visibly jumped 2px there.
+        // The last row ends 8px before its slot does, so it is never cut.
+        _virtualInnerHeight(totalItems) {
+            return `${totalItems * CONFIG.VIRTUAL_ITEM_HEIGHT - CONFIG.VIRTUAL_LIST_CLIP_SAFETY_PX}px`;
+        },
+
+        // Keyboard version of the same rule: when moving the highlight down
+        // needs a scroll, land on a whole-row position instead of one that
+        // leaves the rows 2px off the grid (itemBottom - containerHeight
+        // always ends in those 2px because of the clip safety).
+        _rowGridScrollTopForBottom(itemBottom, containerHeight) {
+            const itemHeight = CONFIG.VIRTUAL_ITEM_HEIGHT;
+            return Math.floor((itemBottom - containerHeight) / itemHeight) * itemHeight;
+        },
+
         // Mirrors adjustScrollToActive() for the links list's own scroll
         // container and index.
         adjustLinksScrollToActive() {
@@ -7551,7 +7575,7 @@
             if (itemTop < scrollTop) {
                 this.linksContainer.scrollTop = itemTop;
             } else if (itemBottom > scrollTop + containerHeight) {
-                this.linksContainer.scrollTop = itemBottom - containerHeight;
+                this.linksContainer.scrollTop = this._rowGridScrollTopForBottom(itemBottom, containerHeight);
             }
 
             this.renderLinks();
@@ -7654,7 +7678,7 @@
             }
 
             const itemHeight = CONFIG.VIRTUAL_ITEM_HEIGHT;
-            this.listInner.style.height = `${totalItems * itemHeight}px`;
+            this.listInner.style.height = this._virtualInnerHeight(totalItems);
 
             const scrollTop = this.listContainer.scrollTop;
             const containerHeight = this.cachedContainerHeight || 400;
@@ -7797,7 +7821,7 @@
             if (itemTop < scrollTop) {
                 this.listContainer.scrollTop = itemTop;
             } else if (itemBottom > scrollTop + containerHeight) {
-                this.listContainer.scrollTop = itemBottom - containerHeight;
+                this.listContainer.scrollTop = this._rowGridScrollTopForBottom(itemBottom, containerHeight);
             }
 
             this.renderVirtualList();
@@ -8890,7 +8914,7 @@
             Shortcuts.init();
 
             if (this.isSilentMode) {
-                Logger.info('Initialized Silent Cloud Worker v35.1');
+                Logger.info('Initialized Silent Cloud Worker v35.2');
                 return;
             }
 
@@ -8908,7 +8932,7 @@
                     Database.fetchCloudBackground();
                 }
             }, CONFIG.CLOUD_HISTORY_THROTTLE_MS);
-            Logger.info('Initialized Xiv Media Downloader v35.1');
+            Logger.info('Initialized Xiv Media Downloader v35.2');
         },
 
         isDirectMediaPage() {
