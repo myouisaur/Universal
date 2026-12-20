@@ -2,7 +2,7 @@
 // @name         [Universal] Xiv Media Downloader
 // @namespace    https://github.com/myouisaur/Universal
 // @icon         data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23FF4081'%3E%3Cpath d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 11h3l-4 4-4-4h3V8h2v5z'/%3E%3C/svg%3E
-// @version      35.2
+// @version      35.4
 // @description  Organizes, tracks, and saves categorized media files through a centralized overlay.
 // @author       Xiv
 // @match        *://*/*
@@ -116,6 +116,7 @@
         KEY_GROUP_LINKS: 'v',               // Alt+V — view the current group's links (header button)
         KEY_ITEM_LINKS: 'l',                // Alt+L — view links for the highlighted list item
         KEY_GROUP_BADGE: 'g',                // Alt+G — activate the highlighted member's group badge
+        KEY_OPEN_DIRECTORY: 'd',            // Alt+Shift+D — open the directory (browse-only on non-media pages), from any page
 
         // Z-Index Layering
         FAB_Z_INDEX: 999990,
@@ -358,6 +359,13 @@
     // `category` is purely presentational — it groups the Settings >
     // Keyboard Shortcuts list into sub-sections so it doesn't read as one
     // undifferentiated wall of rows.
+    //
+    // `modifiers` (optional, default 'Alt') is the label of the fixed
+    // modifier chord the key is pressed with. Only the key is rebindable.
+    // OPEN_DIRECTORY uses Alt+Shift because it must work on ANY page, where
+    // plain Alt+letter opens browser menus (Windows/Linux) and Ctrl combos
+    // belong to the browser; it has its own 'global' context since it is
+    // never active inside the panel and so can't collide with its keys.
     const SHORTCUT_REGISTRY = [
         { id: 'HISTORY_TOGGLE',       label: 'Toggle Recent / Raw History',                context: ['recent'],         category: 'Recent Panel' },
         { id: 'FEATURED_TOGGLE',      label: 'Expand/Collapse Featured Member',            context: ['trending'],       category: 'Trending Panel' },
@@ -375,6 +383,7 @@
         { id: 'TOGGLE_COMMENTS',      label: 'Toggle Comments',                            context: ['links'],          category: 'Links View' },
         { id: 'ADD_LINK',             label: 'Add New Link',                               context: ['links'],          category: 'Links View' },
         { id: 'EDIT',                 label: 'Edit (Link or Manage Database Item)',        context: ['main', 'links'],  category: 'Shared' },
+        { id: 'OPEN_DIRECTORY',       label: 'Open Directory (any page)',                  context: ['global'],         category: 'Global', modifiers: 'Alt + Shift' },
     ];
 
     const Shortcuts = {
@@ -426,6 +435,19 @@
 
         isOverridden(id) {
             return typeof this._overrides[id] === 'string';
+        },
+
+        // True when a keydown is the global "open directory" chord
+        // (Alt+Shift+key). The typed character is checked first; the
+        // physical key position is the fallback because on macOS Option
+        // changes the typed character (Option+Shift+D types "Î"), which
+        // would otherwise never match.
+        matchesOpenDirectory(e) {
+            if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey) return false;
+            const key = this.get('OPEN_DIRECTORY').toLowerCase();
+            if ((e.key || '').toLowerCase() === key) return true;
+            const physicalKey = /^[0-9]$/.test(key) ? `Digit${key}` : `Key${key.toUpperCase()}`;
+            return e.code === physicalKey;
         },
 
         // Returns the id of the shortcut currently bound to `key` within
@@ -3119,7 +3141,18 @@
             return `${baseName}-${rand}.${ext}`;
         },
 
+        // Directory mode has no media to save (the page is not a media file),
+        // and "saving" the page's own address would download junk. The save
+        // buttons are hidden there, but their keyboard shortcuts still reach
+        // these methods, so every one of them stops here first.
+        _isSaveBlocked() {
+            if (!UI.isBrowseOnly) return false;
+            UI.showToast('Directory mode: there is nothing to save here.', 'info');
+            return true;
+        },
+
         executeStandardSave() {
+            if (this._isSaveBlocked()) return;
             const url = window.location.href;
             const originalName = url.substring(url.lastIndexOf('/') + 1).split(/[?#]/)[0] || 'download';
             UI.closeMenu();
@@ -3127,6 +3160,7 @@
         },
 
         executeCustomSave(customName, cart = null, onSuccess = null) {
+            if (this._isSaveBlocked()) return;
             const ext = this.getExtension();
             const safeName = customName.replace(/[\\/:*?"<>|]/g, '_').trim();
             const fileName = CONFIG.CUSTOM_NAMING_FORMAT
@@ -3141,12 +3175,14 @@
         },
 
         executeIdolSave(group, name) {
+            if (this._isSaveBlocked()) return;
             const fileName = this.generateFileName(group, name);
             UI.closeMenu();
             this.triggerDownload(window.location.href, fileName, group, name, CONFIG.PROMPT_ON_IDOL_SAVE, false, null);
         },
 
         executeBatchSave(cart) {
+            if (this._isSaveBlocked()) return;
             if (!cart || cart.length === 0) return;
             const fileName = this.generateBatchFileName(cart);
             UI.closeMenu();
@@ -3431,6 +3467,11 @@
         currentView: 'groups', // 'groups', 'members', 'config', 'diagnostics', 'links'
         isManageMode: false,
         isMultiSelectMode: false,
+        // Directory mode: the overlay was opened on a page that is not a media
+        // file, so there is nothing to save. Member rows open their links
+        // instead and every save control is off (see Downloader._isSaveBlocked).
+        isBrowseOnly: false,
+        _previousBodyOverflow: '',
         cart: [],
 
         recentPanelMode: 'recent',
@@ -4151,6 +4192,9 @@
                 .${CONFIG.UI_PREFIX}-footer       { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--tm-border); flex-shrink: 0; display: flex; flex-direction: column; gap: 0.5rem; }
                 .${CONFIG.UI_PREFIX}-panel-footer { margin-top: auto; padding-top: 1rem; border-top: 1px solid var(--tm-border); display: none; }
                 .${CONFIG.UI_PREFIX}-btn-row      { display: flex; gap: 0.5rem; width: 100%; }
+                /* Directory mode: nothing to save, so the save controls are not shown at all. */
+                #${CONFIG.UI_PREFIX}-overlay.${CONFIG.UI_PREFIX}-browse-only .${CONFIG.UI_PREFIX}-btn-row,
+                #${CONFIG.UI_PREFIX}-overlay.${CONFIG.UI_PREFIX}-browse-only .${CONFIG.UI_PREFIX}-multiselect-btn { display: none !important; }
                 .${CONFIG.UI_PREFIX}-action-btn {
                     flex: 1;
                     display: flex; align-items: center; justify-content: center;
@@ -4965,8 +5009,11 @@
             this._carousel.isSwitching    = false;
         },
 
-        injectGlobals() {
-            if (!document.getElementById(`${CONFIG.UI_PREFIX}-fab`)) {
+        // withFab: the floating open-button only exists on media pages. On
+        // other pages the overlay is opened with the hotkey, and a button
+        // chasing the cursor around someone else's site would be intrusive.
+        injectGlobals({ withFab = true } = {}) {
+            if (withFab && !document.getElementById(`${CONFIG.UI_PREFIX}-fab`)) {
                 this.fab = document.createElement('div');
                 this.fab.id = `${CONFIG.UI_PREFIX}-fab`;
                 this.fab.className = `${CONFIG.UI_PREFIX}-fab`;
@@ -5607,7 +5654,7 @@
                         }
                         this.renderCart();
                     } else {
-                        Downloader.executeIdolSave(itemData.g, itemData.n);
+                        this._activateSidePanelMember(itemData.g, itemData.n);
                     }
                 }
             });
@@ -5984,7 +6031,7 @@
                         }
                         this.renderCart();
                     } else {
-                        Downloader.executeIdolSave(itemData.g, itemData.n);
+                        this._activateSidePanelMember(itemData.g, itemData.n);
                     }
                 }
             });
@@ -6087,6 +6134,14 @@
             if (!this.currentLinkTargetId || !this.currentLinkTargetId.startsWith('member::')) return null;
             const parts = this.currentLinkTargetId.split('::');
             return parts.length >= 2 ? parts[1] : null;
+        },
+
+        // A member row clicked in Recent or Trending: save the current media
+        // under that member, or — in directory mode, where there is nothing
+        // to save — open that member's links, the same as clicking the name.
+        _activateSidePanelMember(group, name) {
+            if (this.isBrowseOnly) this._openMemberLinksInMainPanel(group, name);
+            else Downloader.executeIdolSave(group, name);
         },
 
         _openMemberLinksInMainPanel(group, member) {
@@ -6706,11 +6761,12 @@
             });
 
             this.multiSelectBtn = document.createElement('div');
-            this.multiSelectBtn.className = `${CONFIG.UI_PREFIX}-icon-btn`;
+            this.multiSelectBtn.className = `${CONFIG.UI_PREFIX}-icon-btn ${CONFIG.UI_PREFIX}-multiselect-btn`;
             Utils.makeFocusable(this.multiSelectBtn);
             this.multiSelectBtn.title = "Select Multiple Members";
             this.multiSelectBtn.appendChild(this._createSVG(ICONS.checklist));
             this.multiSelectBtn.onclick = () => {
+                if (this.isBrowseOnly) return;
                 if (!this.isMultiSelectMode) {
                     this.isMultiSelectMode = true;
                     this.multiSelectBtn.title = "Cancel Selection";
@@ -7934,8 +7990,8 @@
             return group;
         },
 
-        _formatShortcutKey(key) {
-            return `Alt + ${(key || '').toUpperCase()}`;
+        _formatShortcutKey(entry) {
+            return `${entry.modifiers || 'Alt'} + ${(Shortcuts.get(entry.id) || '').toUpperCase()}`;
         },
 
         // Rebuilds the entire Keyboard Shortcuts list from SHORTCUT_REGISTRY
@@ -7976,7 +8032,7 @@
             const keybindBtn = document.createElement('button');
             keybindBtn.type = 'button';
             keybindBtn.className = `${CONFIG.UI_PREFIX}-shortcut-keybind`;
-            keybindBtn.textContent = this._formatShortcutKey(Shortcuts.get(entry.id));
+            keybindBtn.textContent = this._formatShortcutKey(entry);
             keybindBtn.title = 'Click, then press a key to rebind';
 
             const resetBtn = document.createElement('button');
@@ -8019,7 +8075,7 @@
             errorMsgEl.textContent = '';
 
             const restoreLabel = () => {
-                keybindBtn.textContent = this._formatShortcutKey(Shortcuts.get(entry.id));
+                keybindBtn.textContent = this._formatShortcutKey(entry);
                 keybindBtn.classList.remove(`${CONFIG.UI_PREFIX}-listening`);
             };
             const cleanup = () => {
@@ -8054,7 +8110,7 @@
                 const conflictEntry = SHORTCUT_REGISTRY.find(s => s.id === result.conflictId);
                 errorMsgEl.textContent = result.invalid
                     ? "That key can't be used for a shortcut."
-                    : `Alt+${e.key.toUpperCase()} is already used by "${conflictEntry ? conflictEntry.label : 'another shortcut'}".`;
+                    : `${(entry.modifiers || 'Alt').replace(/ /g, '')}+${e.key.toUpperCase()} is already used by "${conflictEntry ? conflictEntry.label : 'another shortcut'}".`;
                 errorMsgEl.classList.add(`${CONFIG.UI_PREFIX}-visible`);
                 rowEl.classList.add(`${CONFIG.UI_PREFIX}-shortcut-row-error`);
             };
@@ -8078,6 +8134,8 @@
                         this.cart.splice(idx, 1);
                     }
                     this.renderCart();
+                } else if (this.isBrowseOnly) {
+                    this._enterLinksView(`member::${itemData.group}::${itemData.member}`, itemData.member);
                 } else {
                     Downloader.executeIdolSave(itemData.group, itemData.member);
                 }
@@ -8257,9 +8315,24 @@
         },
 
         render() {
+            // render() also re-runs while the overlay is open, so only the
+            // very first call may record what the page had before us.
+            if (!this.overlay) this._previousBodyOverflow = document.body.style.overflow;
             if (this.overlay) this.overlay.remove();
             this.overlay = document.createElement('div');
             this.overlay.id = `${CONFIG.UI_PREFIX}-overlay`;
+            this.overlay.classList.toggle(`${CONFIG.UI_PREFIX}-browse-only`, this.isBrowseOnly);
+
+            // Directory mode runs on other people's pages, which often have
+            // their own keyboard shortcuts (arrows, letters). Once a key has
+            // reached the overlay's own handlers, keep it from also bubbling
+            // up to the page's handlers. Best effort: a page that listens in
+            // the capture phase on window still sees it first.
+            if (this.isBrowseOnly) {
+                ['keydown', 'keyup', 'keypress'].forEach(type => {
+                    this.overlay.addEventListener(type, (event) => event.stopPropagation());
+                });
+            }
 
             // Tab is disabled entirely for now rather than per-element
             // tabindex="-1" — the panel rebuilds huge numbers of elements
@@ -8817,8 +8890,11 @@
             setTimeout(() => { if (this.searchInput) this.searchInput.focus(); }, 50);
         },
 
-        async showMenu() {
+        // browseOnly: open as a directory (no saving). Set by the hotkey on
+        // pages that are not media files; media pages always open normally.
+        async showMenu({ browseOnly = false } = {}) {
             if (this.overlay) return;
+            this.isBrowseOnly = browseOnly;
             if (CloudAPI.isValid() && !CloudAPI.isRateLimited()) {
                 Storage.fetchCloudBackground(true).catch(e => Logger.warn(`History sync did not finish: ${e.message}`));
                 Database.fetchCloudBackground(true).catch(e => Logger.warn(`Database sync did not finish: ${e.message}`));
@@ -8839,13 +8915,15 @@
             this.recentPanelMode = 'recent';
 
             this.render();
+            if (browseOnly) {
+                this.showToast('Directory mode: pick a name to see their links. Nothing is saved from here.', 'info');
+            }
             this.syncInterval = setInterval(() => {
                 if (CloudAPI.isValid() && !CloudAPI.isRateLimited()) {
-                    // Unforced: respects both the standard throttle and the
-                    // local-write guard, so a poll landing mid-edit can't
-                    // revert changes the user just made in this panel. The
-                    // one-off fetch on menu open (above) stays forced since
-                    // nothing has been edited yet at that point.
+                    // Unforced: respects the standard throttle. A sync while
+                    // the panel is open is safe, since it merges with edits
+                    // made here instead of replacing them. The one-off fetch
+                    // on menu open (above) is forced to catch up immediately.
                     Storage.fetchCloudBackground();
                     Database.fetchCloudBackground();
                 }
@@ -8866,7 +8944,7 @@
                 this.exitMultiSelectMode();
                 this.overlay.remove();
                 this.overlay = null;
-                document.body.style.overflow = '';
+                document.body.style.overflow = this._previousBodyOverflow || '';
 
                 if (this._navKeydownHandler) {
                     document.removeEventListener('keydown', this._navKeydownHandler, true);
@@ -8901,7 +8979,8 @@
     // CORE APPLICATION MODULE
     // =========================================================
     const App = {
-        isSilentMode: false,
+        isSilentMode: false,   // true on every page that is not a media file
+        _uiStarted: false,
 
         init() {
             if (window.__XivMediaDlInitialized) return;
@@ -8912,18 +8991,39 @@
             CloudAPI.loadConfig();
             Storage.init(this.isSilentMode);
             Shortcuts.init();
+            this.bindOpenDirectoryHotkey();
 
             if (this.isSilentMode) {
-                Logger.info('Initialized Silent Cloud Worker v35.2');
+                Logger.info('Initialized Silent Cloud Worker v35.4');
                 return;
             }
 
+            this.startUI({ isMediaPage: true });
+            Logger.info('Initialized Xiv Media Downloader v35.4');
+        },
+
+        isDirectMediaPage() {
+            const type = document.contentType || '';
+            return type.startsWith('image/') || type.startsWith('video/');
+        },
+
+        // Builds everything the overlay needs. Media pages do it at load,
+        // together with the floating button, Ctrl+S and the background
+        // poll. Any other page does it only the first time the directory
+        // hotkey is used, so pages where it is never used stay untouched.
+        startUI({ isMediaPage }) {
+            if (this._uiStarted) return;
+            this._uiStarted = true;
+
             UI.initTemplates();
-            UI.injectGlobals();
+            UI.injectGlobals({ withFab: isMediaPage });
             UI.injectStyles();
-            this.bindEvents();
+            this.bindOverlayKeys();
             Database.init();
             if (CONFIG.FEATURED_ENABLED) Featured.init();
+            if (!isMediaPage) return;
+
+            this.bindMediaPageEvents();
             SaveLedger.sweepStale();
 
             setInterval(() => {
@@ -8932,21 +9032,55 @@
                     Database.fetchCloudBackground();
                 }
             }, CONFIG.CLOUD_HISTORY_THROTTLE_MS);
-            Logger.info('Initialized Xiv Media Downloader v35.2');
         },
 
-        isDirectMediaPage() {
-            const type = document.contentType || '';
-            return type.startsWith('image/') || type.startsWith('video/');
+        _isTypingTarget(el) {
+            return !!el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
         },
 
-        bindEvents() {
-            document.addEventListener('visibilitychange', () => {
-                if (document.visibilityState === 'visible') {
-                    Storage.fetchCloudBackground();
-                    Database.fetchCloudBackground();
+        // Alt+Shift+<key> on any page. Ignored while typing in a text field
+        // (on macOS the chord would otherwise insert a special character),
+        // while the overlay is already open, and on key auto-repeat.
+        bindOpenDirectoryHotkey() {
+            window.addEventListener('keydown', (e) => {
+                if (!Shortcuts.matchesOpenDirectory(e) || e.repeat || UI.overlay) return;
+                if (this._isTypingTarget(e.target)) return;
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                this.openDirectory();
+            }, true);
+        },
+
+        // A media page opens the same overlay as the floating button. Any
+        // other page has nothing to save, so it opens in directory mode.
+        openDirectory() {
+            const browseOnly = this.isSilentMode;
+            this.startUI({ isMediaPage: !browseOnly });
+            UI.showMenu({ browseOnly }).catch(e => Logger.error('Could not open the directory', e));
+        },
+
+        // Closing and carousel keys while the overlay is open.
+        bindOverlayKeys() {
+            window.addEventListener('keydown', (e) => {
+                if (!UI.overlay) return;
+                if (e.key === 'Escape') {
+                    UI.closeMenu();
+                    return;
                 }
-            });
+                if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+                    !e.target.matches('input, textarea, [contenteditable]')) {
+                    e.preventDefault();
+                    if (e.key === 'ArrowLeft') UI._carouselPrev();
+                    else                       UI._carouselNext();
+                }
+            }, true);
+        },
+
+        // Only media pages: the floating button follows the cursor, and
+        // Ctrl+S (the browser's own Save shortcut on a media file) opens the
+        // overlay instead. Cloud pulls when the tab returns to view are set
+        // up by Database.setupForegroundPull().
+        bindMediaPageEvents() {
             document.addEventListener('mousemove', (e) => {
                 if (UI.overlay) return;
                 if (!UI.fabTicking) {
@@ -8959,20 +9093,6 @@
             });
 
             window.addEventListener('keydown', (e) => {
-                if (UI.overlay) {
-                    if (e.key === 'Escape') {
-                        UI.closeMenu();
-                        return;
-                    }
-                    if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
-                        !e.target.matches('input, textarea, [contenteditable]')) {
-                        e.preventDefault();
-                        if (e.key === 'ArrowLeft') UI._carouselPrev();
-                        else                       UI._carouselNext();
-                        return;
-                    }
-                }
-
                 if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
                     e.preventDefault();
                     e.stopImmediatePropagation();
