@@ -2,7 +2,7 @@
 // @name         [Universal] Xiv Media Downloader
 // @namespace    https://github.com/myouisaur/Universal
 // @icon         data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23FF4081'%3E%3Cpath d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 11h3l-4 4-4-4h3V8h2v5z'/%3E%3C/svg%3E
-// @version      35.0
+// @version      35.1
 // @description  Organizes, tracks, and saves categorized media files through a centralized overlay.
 // @author       Xiv
 // @match        *://*/*
@@ -271,6 +271,28 @@
         // string IS the actual content being linked to (e.g. a search-
         // results page), rather than disposable tracking params.
         LINK_CLEANUP_EXCEPTION_DOMAINS: ['balbums.st'],
+
+        // Duplicate Link Guard
+        // A link is a duplicate when its URL means the same page as one
+        // already saved on the same person/group, even if it is written
+        // differently. Only the COMPARISON is lenient; the saved URL is
+        // never changed. Always ignored: http/https/no scheme, a trailing
+        // slash, "#fragments" and "?queries" (queries are kept for
+        // LINK_CLEANUP_EXCEPTION_DOMAINS, where the query IS the page).
+        // Leading subdomains dropped from the host (only when a real
+        // domain remains, so "mobile.de" and "m.me" are left alone):
+        LINK_COMPARE_STRIP_HOST_PREFIXES: ['www', 'm', 'mobile'],
+        // Different hostnames for the same site:
+        LINK_COMPARE_HOST_ALIASES: {
+            'twitter.com': 'x.com',
+            'fb.com': 'facebook.com',
+            'instagr.am': 'instagram.com',
+            'threads.net': 'threads.com'
+        },
+        // Sites where the account name (first path segment) ignores capital
+        // letters. Everywhere else the path is case-sensitive, because
+        // things like short links ("bit.ly/AbC" vs "bit.ly/abc") differ.
+        LINK_COMPARE_CASE_INSENSITIVE_ACCOUNT_HOSTS: ['instagram.com', 'x.com', 'tiktok.com', 'facebook.com', 'threads.com', 'twitch.tv'],
 
         // Featured Member — Weighted Lottery
         FEATURED_ENABLED: true,
@@ -639,6 +661,44 @@
         // email paste.
         isEmailAddress(value) {
             return /^[^\s@:/]+@[^\s@]+\.[^\s@]+$/.test(value);
+        },
+
+        // Reduces a link to a comparison key so different spellings of the
+        // same URL match, e.g. "bit.ly/1234", "https://www.bit.ly/1234/" and
+        // "bit.ly/1234?n=322" all become "bit.ly/1234". Used only to compare
+        // (see Database.findDuplicateLink); the saved URL is never altered.
+        // See CONFIG.LINK_COMPARE_* for what is ignored and why.
+        normalizeUrlForCompare(rawUrl) {
+            const value = (rawUrl || '').trim();
+            if (!value) return '';
+
+            // Email links: "mailto:A@b.com" and "a@b.com" are one address.
+            const emailCandidate = value.replace(/^mailto:/i, '').split('?')[0];
+            if (this.isEmailAddress(emailCandidate)) return `mailto:${emailCandidate.toLowerCase()}`;
+
+            let parsed;
+            try {
+                const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(value);
+                const withScheme = hasScheme ? value : `https://${value.replace(/^\/\//, '')}`;
+                parsed = new URL(withScheme);
+            } catch (e) {
+                return value.toLowerCase().replace(/\/+$/, '');
+            }
+
+            const prefixPattern = new RegExp(`^(?:${CONFIG.LINK_COMPARE_STRIP_HOST_PREFIXES.join('|')})\\.(?=[^.]+\\.)`);
+            const strippedHost = parsed.hostname.toLowerCase().replace(prefixPattern, '');
+            const host = CONFIG.LINK_COMPARE_HOST_ALIASES[strippedHost] || strippedHost;
+
+            let path = parsed.pathname;
+            try { path = decodeURIComponent(path); } catch (e) { /* keep the raw path */ }
+            const segments = path.split('/').filter(Boolean);
+            if (segments.length > 0 && CONFIG.LINK_COMPARE_CASE_INSENSITIVE_ACCOUNT_HOSTS.includes(host)) {
+                segments[0] = segments[0].toLowerCase();
+            }
+
+            const keepsQuery = CONFIG.LINK_CLEANUP_EXCEPTION_DOMAINS.includes(strippedHost);
+            const query = keepsQuery ? parsed.search : '';
+            return `${host}${segments.length ? '/' : ''}${segments.join('/')}${query}`.normalize('NFC');
         },
 
         // Drops a leading "http://"/"https://" for display purposes, e.g.
@@ -1696,6 +1756,17 @@
                 });
             });
             return Array.from(seen.values()).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+        },
+
+        // Another link on this same person/group with the same URL (judged by
+        // Utils.normalizeUrlForCompare), or null. ignoreIndex skips the link
+        // currently being edited so it never counts as its own duplicate.
+        findDuplicateLink(id, url, ignoreIndex = -1) {
+            const key = Utils.normalizeUrlForCompare(url);
+            if (!key) return null;
+            return (this.metaLinks[id] || []).find((link, index) =>
+                index !== ignoreIndex && Utils.normalizeUrlForCompare(link.u) === key
+            ) || null;
         },
 
         addLink(id, url, title, notes) {
@@ -6559,6 +6630,11 @@
                     this.showToast('URL and Title are required.', 'error');
                     return;
                 }
+                const duplicate = Database.findDuplicateLink(this.currentLinkTargetId, u, this.editLinkIndex === null ? -1 : this.editLinkIndex);
+                if (duplicate) {
+                    this.showToast(`That link is already saved here${duplicate.t ? ` as "${duplicate.t}"` : ''}.`, 'error');
+                    return;
+                }
                 if (this.editLinkIndex !== null) {
                     Database.editLink(this.currentLinkTargetId, this.editLinkIndex, u, t, n);
                 } else {
@@ -8814,7 +8890,7 @@
             Shortcuts.init();
 
             if (this.isSilentMode) {
-                Logger.info('Initialized Silent Cloud Worker v35.0');
+                Logger.info('Initialized Silent Cloud Worker v35.1');
                 return;
             }
 
@@ -8832,7 +8908,7 @@
                     Database.fetchCloudBackground();
                 }
             }, CONFIG.CLOUD_HISTORY_THROTTLE_MS);
-            Logger.info('Initialized Xiv Media Downloader v35.0');
+            Logger.info('Initialized Xiv Media Downloader v35.1');
         },
 
         isDirectMediaPage() {
