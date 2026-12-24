@@ -2,7 +2,7 @@
 // @name         [Universal] Xiv Media Downloader
 // @namespace    https://github.com/myouisaur/Universal
 // @icon         data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23FF4081'%3E%3Cpath d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 11h3l-4 4-4-4h3V8h2v5z'/%3E%3C/svg%3E
-// @version      35.4
+// @version      35.7
 // @description  Organizes, tracks, and saves categorized media files through a centralized overlay.
 // @author       Xiv
 // @match        *://*/*
@@ -121,6 +121,13 @@
         // Z-Index Layering
         FAB_Z_INDEX: 999990,
         OVERLAY_Z_INDEX: 999999,
+
+        // Floating Save Button
+        BUTTON_PREFS_KEY: 'xiv_media_dl_button_prefs',
+        FAB_DEFAULT_MOTION: 'fade',          // 'fade' (teleport) or 'glide'
+        FAB_MOVE_MS: 200,                    // one glide hop, or a full fade-out + fade-in
+        QUICK_SAVE_COUNT: 3,
+        QUICK_SAVE_HOLD_MARGIN_PX: 48,       // the button stays put while the cursor is this close
 
         // History Retention & Cloud Sync Timing
         SAVE_DEBOUNCE_MS: 1000,
@@ -2493,10 +2500,8 @@
                 try {
                     const parsed = Utils.repairDeep(JSON.parse(newValue || '[]'));
                     this._cache = HistoryMerge.toSortedArray(HistoryMerge.toMap(parsed));
-                    if (UI.overlay) {
-                        UI.refreshSidePanels();
-                        UI.updateSyncTimeUI();
-                    }
+                    UI.refreshSidePanels();
+                    if (UI.overlay) UI.updateSyncTimeUI();
                 } catch (e) {
                     Logger.warn('Another tab updated the history but this tab could not read it. It will catch up on the next sync.');
                 }
@@ -2714,7 +2719,7 @@
                 const viewIsStale = !this._cache || this._cache.length !== finalMap.size;
                 this._cache = HistoryMerge.toSortedArray(finalMap);
                 if (storageChanged) GM_setValue(CONFIG.STORAGE_KEY, JSON.stringify(this._cache));
-                if ((storageChanged || viewIsStale) && UI.overlay) UI.refreshSidePanels();
+                if (storageChanged || viewIsStale) UI.refreshSidePanels();
 
                 if (!HistoryMerge.sameKeysAsSet(plan.baseKeys, plan.merged)) this._writeBase(plan.merged);
 
@@ -2762,10 +2767,8 @@
                 GM_setValue(CONFIG.STORAGE_KEY, JSON.stringify(this._cache));
                 this._setDirty(true);
 
-                if (UI.overlay) {
-                    UI.refreshSidePanels();
-                    UI.refreshDatabaseView();
-                }
+                UI.refreshSidePanels();
+                UI.refreshDatabaseView();
             }));
         },
 
@@ -2803,7 +2806,7 @@
                     GM_setValue(CONFIG.STORAGE_KEY, JSON.stringify(this._cache));
                     this._setDirty(true);
                     this._scheduleQuietPush();
-                    if (UI.overlay) UI.refreshSidePanels();
+                    UI.refreshSidePanels();
                 }
             }));
         },
@@ -2823,7 +2826,7 @@
                     GM_setValue(CONFIG.STORAGE_KEY, JSON.stringify(this._cache));
                     this._setDirty(true);
                     this._scheduleQuietPush();
-                    if (UI.overlay) UI.refreshSidePanels();
+                    UI.refreshSidePanels();
                 }
             }));
         },
@@ -2840,8 +2843,8 @@
                     GM_setValue(CONFIG.STORAGE_KEY, JSON.stringify(this._cache));
                     this._setDirty(true);
                     this._scheduleQuietPush();
+                    UI.refreshSidePanels();
                     if (UI.overlay) {
-                        UI.refreshSidePanels();
                         UI.showToast(`Deleted ${idsClone.size} item(s) from history.`, 'success');
                     }
                 }
@@ -3451,10 +3454,63 @@
     };
 
     // =========================================================
+    // SAVE BUTTON PREFERENCES
+    // =========================================================
+    const ButtonPrefs = {
+        _listeners: [],
+        _cache: null,
+        _watching: false,
+
+        _normalize(raw) {
+            const motion = raw && ['fade', 'glide'].includes(raw.motion) ? raw.motion : CONFIG.FAB_DEFAULT_MOTION;
+            const showRecent = !raw || raw.showRecent !== false;
+            return { motion, showRecent };
+        },
+
+        _parse(json) {
+            try {
+                return this._normalize(JSON.parse(json));
+            } catch (e) {
+                Logger.warn('Save button settings were unreadable, so the defaults are being used.');
+                return this._normalize(null);
+            }
+        },
+
+        get() {
+            if (!this._cache) this._cache = this._parse(GM_getValue(CONFIG.BUTTON_PREFS_KEY, 'null'));
+            return this._cache;
+        },
+
+        set(changes) {
+            this._cache = this._normalize({ ...this.get(), ...changes });
+            GM_setValue(CONFIG.BUTTON_PREFS_KEY, JSON.stringify(this._cache));
+            this._notify();
+        },
+
+        onChange(listener) {
+            this._listeners.push(listener);
+            if (this._watching || typeof GM_addValueChangeListener !== 'function') return;
+            this._watching = true;
+            GM_addValueChangeListener(CONFIG.BUTTON_PREFS_KEY, (key, oldValue, newValue, remote) => {
+                if (!remote) return;
+                this._cache = this._parse(newValue || 'null');
+                this._notify();
+            });
+        },
+
+        _notify() {
+            this._listeners.forEach(listener => listener());
+        }
+    };
+
+    // =========================================================
     // UI MODULE
     // =========================================================
     const UI = {
         fab: null,
+        fabDock: null,
+        quickStack: null,
+        _lastQuickSaveAt: 0,
         fabTicking: false,
 
         // Edge Routing Variables
@@ -3638,14 +3694,27 @@
                     --tm-confirm-hover: #244935;
                 }
 
-                .${CONFIG.UI_PREFIX}-fab {
+                .${CONFIG.UI_PREFIX}-fab-dock {
                     position: fixed;
                     top: calc(100vh - 6rem); left: calc(100vw - 6rem);
                     width: 3.5rem; height: 3.5rem;
+                    z-index: ${CONFIG.FAB_Z_INDEX};
+                    pointer-events: none;
+                    --xiv-move: 0s;
+                    --xiv-pill-min: clamp(6.5rem, 28vw, 9.25rem);
+                }
+                .${CONFIG.UI_PREFIX}-fab {
+                    position: relative;
+                    z-index: 2;
+                    width: 3.5rem; height: 3.5rem; padding: 0; margin: 0;
+                    box-sizing: border-box;
                     border-radius: 50%;
+                }
+                .${CONFIG.UI_PREFIX}-fab,
+                .${CONFIG.UI_PREFIX}-quick-pill {
                     display: flex; align-items: center; justify-content: center;
                     cursor: pointer;
-                    z-index: ${CONFIG.FAB_Z_INDEX};
+                    pointer-events: auto;
                     overflow: hidden;
                     border: none;
                     outline: none;
@@ -3674,7 +3743,8 @@
                     user-select: none; -webkit-user-select: none; -moz-user-select: none;
                 }
                 /* Gradient border ring (mask-composite trick) */
-                .${CONFIG.UI_PREFIX}-fab::before {
+                .${CONFIG.UI_PREFIX}-fab::before,
+                .${CONFIG.UI_PREFIX}-quick-pill::before {
                     content: '';
                     position: absolute;
                     inset: 0;
@@ -3693,7 +3763,8 @@
                     z-index: 5;
                 }
                 /* Top glare / specular highlight */
-                .${CONFIG.UI_PREFIX}-fab::after {
+                .${CONFIG.UI_PREFIX}-fab::after,
+                .${CONFIG.UI_PREFIX}-quick-pill::after {
                     content: '';
                     position: absolute;
                     top: 0; left: 0; right: 0;
@@ -3751,7 +3822,8 @@
                         drop-shadow(0 0.06em 0.19em rgba(0,0,0,0.50));
                 }
                 .${CONFIG.UI_PREFIX}-fab-icon-wrapper svg { width: 1.5rem; height: 1.5rem; fill: var(--tm-text-main); }
-                .${CONFIG.UI_PREFIX}-fab:hover {
+                .${CONFIG.UI_PREFIX}-fab:hover,
+                .${CONFIG.UI_PREFIX}-quick-pill:hover {
                     transform: scale(1.05);
                     box-shadow:
                         inset 0     0.09em 0    rgba(255,255,255,0.8),
@@ -3762,11 +3834,81 @@
                         0 0.5em     1.5em       rgba(0,0,0,0.35),
                         0 0.18em    0.45em      rgba(0,0,0,0.22);
                 }
-                .${CONFIG.UI_PREFIX}-fab:active { transform: scale(0.96); }
-                .${CONFIG.UI_PREFIX}-fab:focus-visible {
+                .${CONFIG.UI_PREFIX}-fab:active,
+                .${CONFIG.UI_PREFIX}-quick-pill:active { transform: scale(0.96); }
+                .${CONFIG.UI_PREFIX}-fab:focus-visible,
+                .${CONFIG.UI_PREFIX}-quick-pill:focus-visible {
                     outline: 2px solid var(--tm-primary);
                     outline-offset: 3px;
                 }
+
+                .${CONFIG.UI_PREFIX}-quick-stack {
+                    position: absolute; top: 0;
+                    display: flex; flex-direction: column; gap: 0.4rem;
+                    width: max-content;
+                    min-width: var(--xiv-pill-min);
+                    max-width: min(18rem, calc(100vw - 5rem));
+                    transform: translate(var(--xiv-x, 0), var(--xiv-y, 0));
+                    transition: left var(--xiv-move) ease, transform var(--xiv-move) ease;
+                }
+                .${CONFIG.UI_PREFIX}-quick-stack[hidden] { display: none; }
+                .${CONFIG.UI_PREFIX}-fab-dock[data-v="N"] .${CONFIG.UI_PREFIX}-quick-stack { --xiv-y: 4.1rem; }
+                .${CONFIG.UI_PREFIX}-fab-dock[data-v="S"] .${CONFIG.UI_PREFIX}-quick-stack { --xiv-y: calc(-100% - 0.6rem); flex-direction: column-reverse; }
+                .${CONFIG.UI_PREFIX}-fab-dock[data-h="W"] .${CONFIG.UI_PREFIX}-quick-stack { left: 0; }
+                /* Anchored by its right edge, so any width stays flush with the button */
+                .${CONFIG.UI_PREFIX}-fab-dock[data-h="E"] .${CONFIG.UI_PREFIX}-quick-stack { left: 3.5rem; --xiv-x: -100%; }
+                .${CONFIG.UI_PREFIX}-quick-pill {
+                    position: relative;
+                    width: 100%; height: 2.1rem; flex-shrink: 0;
+                    margin: 0; padding: 0; box-sizing: border-box;
+                    border-radius: 999px;
+                    align-items: stretch;
+                    font: 600 0.76rem/1.2 'Inter', -apple-system, sans-serif;
+                    color: rgba(255,255,255,0.96);
+                    text-shadow: 0 0 0.25em rgba(0,0,0,0.85), 0 0.06em 0.19em rgba(0,0,0,0.7);
+                }
+                .${CONFIG.UI_PREFIX}-quick-name,
+                .${CONFIG.UI_PREFIX}-quick-group {
+                    position: relative; z-index: 6;
+                    display: flex; align-items: center;
+                    margin: 0; border: 0; background: none; box-shadow: none; cursor: pointer;
+                    color: inherit; font: inherit; text-shadow: inherit;
+                    text-transform: none; letter-spacing: normal;
+                }
+                .${CONFIG.UI_PREFIX}-quick-name { flex: 1 1 auto; min-width: 0; padding: 0 0.25rem 0 0.8rem; text-align: left; }
+                .${CONFIG.UI_PREFIX}-quick-group { flex: 0 1 auto; min-width: 0; padding: 0 0.35rem; }
+                .${CONFIG.UI_PREFIX}-quick-name:focus-visible,
+                .${CONFIG.UI_PREFIX}-quick-group:focus-visible { outline: 2px solid #fff; outline-offset: -3px; border-radius: 999px; }
+                .${CONFIG.UI_PREFIX}-quick-label {
+                    min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+                }
+                /* Recessed glass groove, after the Viewed Post Marker switch track */
+                .${CONFIG.UI_PREFIX}-quick-chip {
+                    font-size: 0.6rem; font-weight: 700; letter-spacing: 0.04em;
+                    padding: 0.2rem 0.5rem; border-radius: 999px;
+                    background: rgba(255,255,255,0.08);
+                    box-shadow:
+                        inset 0 0.1rem 0.25rem rgba(0,0,0,0.35),
+                        inset 0 -0.06rem 0 rgba(255,255,255,0.28),
+                        0 0 0 0.03rem rgba(255,255,255,0.14);
+                    transition: background-color 0.2s ease;
+                }
+                .${CONFIG.UI_PREFIX}-quick-group:hover .${CONFIG.UI_PREFIX}-quick-chip { background: rgba(255,255,255,0.3); }
+                .${CONFIG.UI_PREFIX}-fab-dock .${CONFIG.UI_PREFIX}-fab,
+                .${CONFIG.UI_PREFIX}-fab-dock .${CONFIG.UI_PREFIX}-quick-pill {
+                    transition: opacity ${CONFIG.FAB_MOVE_MS / 2}ms ease, transform 0.2s ease, box-shadow 0.35s ease, background 0.35s ease;
+                }
+                .${CONFIG.UI_PREFIX}-fab-dock.${CONFIG.UI_PREFIX}-fading .${CONFIG.UI_PREFIX}-fab,
+                .${CONFIG.UI_PREFIX}-fab-dock.${CONFIG.UI_PREFIX}-fading .${CONFIG.UI_PREFIX}-quick-pill { opacity: 0; pointer-events: none; }
+                .${CONFIG.UI_PREFIX}-settings-choice {
+                    display: flex; align-items: center; gap: 0.6rem; cursor: pointer;
+                    background: var(--tm-bg-input); border: 1px solid var(--tm-border-light);
+                    border-radius: 0.6rem; padding: 0.7rem 0.8rem;
+                    font-size: 0.82rem; color: var(--tm-text-main); text-align: left;
+                }
+                .${CONFIG.UI_PREFIX}-settings-choice:hover { border-color: var(--tm-text-dark); }
+                .${CONFIG.UI_PREFIX}-settings-choice:focus-within { border-color: var(--tm-primary); }
+                .${CONFIG.UI_PREFIX}-settings-choice input { margin: 0; flex-shrink: 0; accent-color: var(--tm-primary); }
 
                 #${CONFIG.UI_PREFIX}-overlay {
                     position: fixed;
@@ -3914,32 +4056,31 @@
                 /* ── Toast Notifications ──────────────────────────────────── */
                 #${CONFIG.UI_PREFIX}-toast-wrapper {
                     position: fixed;
-                    bottom: 2rem; left: 2rem;
+                    bottom: 2rem; left: 50%; transform: translateX(-50%);
+                    width: max-content; max-width: calc(100vw - 2rem);
                     display: flex; flex-direction: column; gap: 0.8rem; z-index: ${CONFIG.OVERLAY_Z_INDEX + 10};
-                    pointer-events: none; align-items: flex-start;
+                    pointer-events: none; align-items: center;
                     font-family: 'Inter', -apple-system, sans-serif;
-                    /* Smooth reposition when the FAB docks bottom-left and
-                       would otherwise cover incoming toasts — see
-                       processFABMove()'s toggle of --fab-clearance below. */
-                    transition: bottom 0.35s cubic-bezier(0.4, 0, 0.2, 1);
-                }
-                #${CONFIG.UI_PREFIX}-toast-wrapper.${CONFIG.UI_PREFIX}-toast-fab-clearance {
-                    bottom: calc(2rem + 4.5rem);
                 }
                 .${CONFIG.UI_PREFIX}-toast {
-                    background: rgba(20,20,20,0.95);
-                    backdrop-filter: blur(10px);
-                    border: 1px solid var(--tm-border-light); border-left: 4px solid var(--tm-primary);
-                    color: var(--tm-text-main); padding: 0.8rem 1.2rem; border-radius: 0.6rem;
-                    font-size: 0.85rem;
-                    font-weight: 500; box-shadow: 0 8px 16px rgba(0,0,0,0.5);
+                    background: rgba(20,20,24,0.45);
+                    backdrop-filter: blur(14px) saturate(180%);
+                    -webkit-backdrop-filter: blur(14px) saturate(180%);
+                    border: 1px solid rgba(255,255,255,0.18); border-left: 3px solid var(--tm-primary);
+                    color: #fff; padding: 0.55rem 0.85rem; border-radius: 0.9rem;
+                    font-size: 0.78rem; font-weight: 500;
+                    text-shadow: 0 0 0.25rem rgba(0,0,0,0.8);
+                    box-shadow:
+                        inset 0 0.09rem 0 rgba(255,255,255,0.35),
+                        inset 0 -0.09rem 0 rgba(255,255,255,0.06),
+                        0 0.4rem 1.25rem rgba(0,0,0,0.32);
                     display: flex; align-items: center; gap: 0.6rem; pointer-events: auto;
-                    max-width: 320px; will-change: transform, opacity;
+                    box-sizing: border-box; max-width: min(280px, 100%); will-change: transform, opacity;
                 }
-                .${CONFIG.UI_PREFIX}-dl-toast { flex-direction: column; align-items: flex-start; gap: 0; padding: 0.8rem 1rem 1rem 1rem; position: relative; overflow: hidden; min-width: 250px; }
+                .${CONFIG.UI_PREFIX}-dl-toast { flex-direction: column; align-items: flex-start; gap: 0; padding: 0.55rem 0.75rem 0.7rem; position: relative; overflow: hidden; min-width: min(210px, 100%); }
                 .${CONFIG.UI_PREFIX}-dl-info  { display: flex; flex-direction: column; gap: 0.2rem; width: 100%; }
                 .${CONFIG.UI_PREFIX}-dl-title  { font-weight: 600; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; max-width: 100%; }
-                .${CONFIG.UI_PREFIX}-dl-status { font-size: 0.75rem; color: var(--tm-text-muted); font-variant-numeric: tabular-nums; }
+                .${CONFIG.UI_PREFIX}-dl-status { font-size: 0.7rem; color: rgba(255,255,255,0.8); font-variant-numeric: tabular-nums; }
                 .${CONFIG.UI_PREFIX}-progress-bg   { position: absolute; bottom: 0; left: 0; width: 100%; height: 3px; background: rgba(255,255,255,0.1); }
                 .${CONFIG.UI_PREFIX}-progress-fill { height: 100%; background: var(--tm-primary); border-radius: 2px; }
                 .${CONFIG.UI_PREFIX}-toast.syncing            { border-left-color: var(--tm-warning); }
@@ -3948,19 +4089,21 @@
                 .${CONFIG.UI_PREFIX}-toast.success  .${CONFIG.UI_PREFIX}-progress-fill { background: var(--tm-success); }
                 .${CONFIG.UI_PREFIX}-toast.error              { border-left-color: var(--tm-danger); }
                 .${CONFIG.UI_PREFIX}-toast.error    .${CONFIG.UI_PREFIX}-progress-fill { background: var(--tm-danger); }
-                @keyframes tmToastFadeIn   { from { opacity: 0; transform: translateX(-20px) scale(0.95); } to { opacity: 1; transform: translateX(0) scale(1); } }
-                @keyframes tmToastFadeOut  { from { opacity: 1; transform: translateX(0) scale(1); height: auto; } to { opacity: 0; transform: translateX(-20px) scale(0.95); margin-top: -10px; } }
+                @keyframes tmToastFadeIn   { from { opacity: 0; transform: translateY(20px) scale(0.95); } to { opacity: 1; transform: translateY(0) scale(1); } }
+                @keyframes tmToastFadeOut  { from { opacity: 1; transform: translateY(0) scale(1); height: auto; } to { opacity: 0; transform: translateY(20px) scale(0.95); margin-top: -10px; } }
                 @keyframes tmCountdownBorder { 0% { border-left-color: var(--tm-success); } 50% { border-left-color: var(--tm-warning); } 100% { border-left-color: var(--tm-danger); } }
                 @keyframes tmCountdownFill   { 0% { background-color: var(--tm-success); } 50% { background-color: var(--tm-warning); } 100% { background-color: var(--tm-danger); } }
                 @keyframes tmCountdownWidth  { 0% { width: 100%; } 100% { width: 0%; } }
                 .${CONFIG.UI_PREFIX}-cancel-btn {
-                    background: #222;
-                    color: var(--tm-text-main); border: 1px solid #444;
-                    padding: 0.3rem 0.5rem; border-radius: 0.4rem; font-size: 0.75rem;
+                    background: rgba(255,255,255,0.12);
+                    color: #fff; border: 1px solid rgba(255,255,255,0.22);
+                    box-shadow: inset 0 0.06rem 0 rgba(255,255,255,0.3);
+                    padding: 0.25rem 0.55rem; border-radius: 999px; font-size: 0.72rem;
                     cursor: pointer; transition: background 0.2s, border-color 0.2s;
                     outline: none; flex-shrink: 0;
                 }
-                .${CONFIG.UI_PREFIX}-cancel-btn:hover { background: var(--tm-border-light); border-color: var(--tm-text-dark); }
+                .${CONFIG.UI_PREFIX}-cancel-btn:hover { background: rgba(255,255,255,0.25); border-color: rgba(255,255,255,0.45); }
+                .${CONFIG.UI_PREFIX}-cancel-btn:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 
                 /* ── Queue Panel Items ────────────────────────────────────── */
                 .${CONFIG.UI_PREFIX}-queue-item {
@@ -5014,22 +5157,15 @@
         // chasing the cursor around someone else's site would be intrusive.
         injectGlobals({ withFab = true } = {}) {
             if (withFab && !document.getElementById(`${CONFIG.UI_PREFIX}-fab`)) {
+                this.fabDock = document.createElement('div');
+                this.fabDock.className = `${CONFIG.UI_PREFIX}-fab-dock`;
+                this.fabDock.dataset.v = 'S';
+                this.fabDock.dataset.h = 'E';
                 this.fab = document.createElement('div');
                 this.fab.id = `${CONFIG.UI_PREFIX}-fab`;
                 this.fab.className = `${CONFIG.UI_PREFIX}-fab`;
                 this.fab.title = "Open Download Manager (Ctrl+S)";
-                const glassLens = document.createElement('div');
-                glassLens.className = `${CONFIG.UI_PREFIX}-fab-glass-lens`;
-                const glassScatter = document.createElement('div');
-                glassScatter.className = `${CONFIG.UI_PREFIX}-fab-glass-scatter`;
-                const glassChroma = document.createElement('div');
-                glassChroma.className = `${CONFIG.UI_PREFIX}-fab-glass-chroma`;
-                const glassRim = document.createElement('div');
-                glassRim.className = `${CONFIG.UI_PREFIX}-fab-glass-rim`;
-                this.fab.appendChild(glassLens);
-                this.fab.appendChild(glassScatter);
-                this.fab.appendChild(glassChroma);
-                this.fab.appendChild(glassRim);
+                this._appendGlassLayers(this.fab);
                 const iconWrapper = document.createElement('span');
                 iconWrapper.className = `${CONFIG.UI_PREFIX}-fab-icon-wrapper`;
                 iconWrapper.appendChild(this._createSVG(ICONS.fab));
@@ -5038,10 +5174,17 @@
                 this.fab.onclick = () => this.showMenu();
                 Utils.makeFocusable(this.fab);
 
-                this.fab.style.top = 'calc(100vh - 6rem)';
-                this.fab.style.left = 'calc(100vw - 6rem)';
+                this.quickStack = document.createElement('div');
+                this.quickStack.className = `${CONFIG.UI_PREFIX}-quick-stack`;
+                this.quickStack.setAttribute('role', 'group');
+                this.quickStack.setAttribute('aria-label', 'Recent saves');
+                this.quickStack.addEventListener('click', (e) => this._handleQuickSaveClick(e));
 
-                document.body.appendChild(this.fab);
+                this.fabDock.append(this.fab, this.quickStack);
+                document.body.appendChild(this.fabDock);
+
+                this.renderQuickSaves();
+                ButtonPrefs.onChange(() => this.renderQuickSaves());
             }
             if (!document.getElementById(`${CONFIG.UI_PREFIX}-toast-wrapper`)) {
                 this.toastContainer = document.createElement('div');
@@ -5050,55 +5193,146 @@
             }
         },
 
+        _appendGlassLayers(el) {
+            ['lens', 'scatter', 'chroma', 'rim'].forEach(layer => {
+                const div = document.createElement('span');
+                div.className = `${CONFIG.UI_PREFIX}-fab-glass-${layer}`;
+                el.appendChild(div);
+            });
+        },
+
+        renderQuickSaves() {
+            if (!this.quickStack) return;
+            const items = ButtonPrefs.get().showRecent
+                ? Storage.getRecentStats().slice(0, CONFIG.QUICK_SAVE_COUNT)
+                : [];
+
+            // Skip identical rebuilds so background syncs never steal focus or flicker.
+            const signature = JSON.stringify(items.map(item => [item.g, item.n]));
+            if (this.quickStack.dataset.signature === signature) return;
+            this.quickStack.dataset.signature = signature;
+            this.quickStack.hidden = items.length === 0;
+
+            this.quickStack.replaceChildren(...items.map(item => {
+                const pill = document.createElement('div');
+                pill.className = `${CONFIG.UI_PREFIX}-quick-pill`;
+                pill.dataset.group = item.g;
+                pill.dataset.member = item.n;
+                this._appendGlassLayers(pill);
+
+                const createPart = (part, text, title, labelClass) => {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = `${CONFIG.UI_PREFIX}-quick-${part}`;
+                    button.title = title;
+                    button.setAttribute('aria-label', title);
+                    const label = document.createElement('span');
+                    label.className = labelClass;
+                    label.textContent = text;
+                    button.appendChild(label);
+                    return button;
+                };
+                const labelClass = `${CONFIG.UI_PREFIX}-quick-label`;
+                pill.append(
+                    createPart('name', item.n, `Save as ${item.n} (${item.g})`, labelClass),
+                    createPart('group', item.g, `Show ${item.g} members`,
+                        `${labelClass} ${CONFIG.UI_PREFIX}-quick-chip`)
+                );
+                return pill;
+            }));
+        },
+
+        _handleQuickSaveClick(e) {
+            const pill = e.target.closest(`.${CONFIG.UI_PREFIX}-quick-pill`);
+            if (!pill) return;
+            if (e.target.closest(`.${CONFIG.UI_PREFIX}-quick-group`)) {
+                this._openGroupFromQuickSave(pill.dataset.group);
+                return;
+            }
+            // A double-click must not queue the same file twice.
+            const now = Date.now();
+            if (now - this._lastQuickSaveAt < CONFIG.DUPLICATE_SAVE_GUARD_MS) return;
+            this._lastQuickSaveAt = now;
+            Downloader.executeIdolSave(pill.dataset.group, pill.dataset.member);
+        },
+
+        _openGroupFromQuickSave(group) {
+            this.showMenu()
+                .then(() => this._openGroupInMainPanel(group))
+                .catch(err => {
+                    Logger.error(`Could not open the ${group} group from a recent-save pill.`, err);
+                    this.showToast('Could not open the menu. Please reload the page and try again.', 'error');
+                });
+        },
+
+        _isNearFab(x, y) {
+            const margin = CONFIG.QUICK_SAVE_HOLD_MARGIN_PX;
+            const boxes = [this.fab.getBoundingClientRect()];
+            if (!this.quickStack.hidden) boxes.push(this.quickStack.getBoundingClientRect());
+            return x >= Math.min(...boxes.map(box => box.left)) - margin &&
+                x <= Math.max(...boxes.map(box => box.right)) + margin &&
+                y >= Math.min(...boxes.map(box => box.top)) - margin &&
+                y <= Math.max(...boxes.map(box => box.bottom)) + margin;
+        },
+
         updateFABPosition(cursorX, cursorY) {
             if (!this.fab) return;
             const halfW = window.innerWidth / 2;
             const halfH = window.innerHeight / 2;
-            let newQuad = (cursorY < halfH ? 'N' : 'S') + (cursorX < halfW ? 'W' : 'E');
-            if (newQuad !== this.fabTargetQuad) {
-                this.fabTargetQuad = newQuad;
-                this.processFABMove();
-            }
+            const newQuad = (cursorY < halfH ? 'N' : 'S') + (cursorX < halfW ? 'W' : 'E');
+            if (newQuad === this.fabTargetQuad) return;
+            if (!this.fabIsAnimating && this._isNearFab(cursorX, cursorY)) return;
+            this.fabTargetQuad = newQuad;
+            this.processFABMove();
         },
 
         processFABMove() {
             if (this.fabIsAnimating || this.fabCurrentQuad === this.fabTargetQuad) return;
-
-            let nextQuad;
-            if (this.fabCurrentQuad[0] === this.fabTargetQuad[0] || this.fabCurrentQuad[1] === this.fabTargetQuad[1]) {
-                nextQuad = this.fabTargetQuad;
-            } else {
-                nextQuad = this.fabCurrentQuad[0] + this.fabTargetQuad[1];
-            }
-
             this.fabIsAnimating = true;
-            const targetTop = nextQuad[0] === 'N' ? '2.5rem' : 'calc(100vh - 6rem)';
-            const targetLeft = nextQuad[1] === 'W' ? '2.5rem' : 'calc(100vw - 6rem)';
+            if (ButtonPrefs.get().motion === 'glide') this._glideFAB();
+            else this._teleportFAB();
+        },
 
-            // Toasts default to bottom-left too, so they'd sit right under a
-            // FAB docked there. Shift them up smoothly only while the FAB is
-            // actually in (or moving into) that corner — anywhere else,
-            // toasts behave exactly as before. Toggled per-leg so it stays
-            // in sync with the FAB's own two-hop diagonal movement.
-            if (this.toastContainer) {
-                this.toastContainer.classList.toggle(
-                    `${CONFIG.UI_PREFIX}-toast-fab-clearance`,
-                    nextQuad === 'SW'
-                );
-            }
+        _placeFAB(quad, moveTime) {
+            this.fabDock.style.setProperty('--xiv-move', moveTime);
+            this.fabDock.dataset.v = quad[0];
+            this.fabDock.dataset.h = quad[1];
+            this.fabDock.style.top = quad[0] === 'N' ? '2.5rem' : 'calc(100vh - 6rem)';
+            this.fabDock.style.left = quad[1] === 'W' ? '2.5rem' : 'calc(100vw - 6rem)';
+        },
 
-            const isFinalLeg = nextQuad === this.fabTargetQuad;
-            const easing = isFinalLeg ? 'cubic-bezier(0.25, 0.8, 0.25, 1)' : 'linear';
+        _finishFABMove(quad) {
+            this.fabCurrentQuad = quad;
+            this.fabIsAnimating = false;
+            this.processFABMove();
+        },
 
-            this.fab.style.transition = `top 0.2s ${easing}, left 0.2s ${easing}, background 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease`;
-            this.fab.style.top = targetTop;
-            this.fab.style.left = targetLeft;
+        // Diagonal moves travel in two hops so the button never crosses the media.
+        _glideFAB() {
+            const sharesEdge = this.fabCurrentQuad[0] === this.fabTargetQuad[0] ||
+                this.fabCurrentQuad[1] === this.fabTargetQuad[1];
+            const nextQuad = sharesEdge ? this.fabTargetQuad : this.fabCurrentQuad[0] + this.fabTargetQuad[1];
+            const easing = nextQuad === this.fabTargetQuad ? 'cubic-bezier(0.25, 0.8, 0.25, 1)' : 'linear';
+            const moveTime = `${CONFIG.FAB_MOVE_MS}ms`;
+
+            this.fabDock.style.transition = `top ${moveTime} ${easing}, left ${moveTime} ${easing}`;
+            this._placeFAB(nextQuad, moveTime);
+            setTimeout(() => this._finishFABMove(nextQuad), CONFIG.FAB_MOVE_MS);
+        },
+
+        _teleportFAB() {
+            const half = CONFIG.FAB_MOVE_MS / 2;
+            const fadingClass = `${CONFIG.UI_PREFIX}-fading`;
+            this.fabDock.classList.add(fadingClass);
 
             setTimeout(() => {
-                this.fabCurrentQuad = nextQuad;
-                this.fabIsAnimating = false;
-                this.processFABMove();
-            }, 200);
+                // Read the target late so a cursor that kept moving lands correctly.
+                const quad = this.fabTargetQuad;
+                this.fabDock.style.transition = 'none';
+                this._placeFAB(quad, '0s');
+                this.fabDock.classList.remove(fadingClass);
+                setTimeout(() => this._finishFABMove(quad), half);
+            }, half);
         },
 
         manageToastCount() {
@@ -6204,6 +6438,7 @@
         },
 
         refreshSidePanels() {
+            this.renderQuickSaves();
             if (!this.overlay) return;
             if (this.recentPanelMode === 'history') {
                 this.sidePanels.recent.data = Storage.getRawHistory();
@@ -6509,6 +6744,9 @@
 
             credentialsGroup.appendChild(token.fieldWrapper);
             configBody.appendChild(credentialsGroup);
+
+            // --- Save Button ---
+            configBody.appendChild(this._createButtonSettings());
 
             // --- Keyboard Shortcuts ---
             const resetAllShortcutsBtn = document.createElement('button');
@@ -7990,6 +8228,34 @@
             return group;
         },
 
+        // Applied the moment they are clicked, so they sit outside the
+        // Save Settings button and its unsaved-changes check.
+        _createButtonSettings() {
+            const section = this._createSettingsSectionGroup(
+                'Save Button', 'How the floating Save button moves and what it shows. Changes apply immediately.'
+            );
+            const prefs = ButtonPrefs.get();
+            const addChoice = (type, labelText, checked, onSelect) => {
+                const label = document.createElement('label');
+                label.className = `${CONFIG.UI_PREFIX}-settings-choice`;
+                const input = document.createElement('input');
+                input.type = type;
+                input.name = `${CONFIG.UI_PREFIX}-fab-motion`;
+                input.checked = checked;
+                input.addEventListener('change', () => onSelect(input.checked));
+                label.append(input, document.createTextNode(labelText));
+                section.appendChild(label);
+            };
+
+            addChoice('radio', 'Fade teleport: fades out and reappears in the new corner',
+                prefs.motion === 'fade', () => ButtonPrefs.set({ motion: 'fade' }));
+            addChoice('radio', 'Glide: slides along the screen edges',
+                prefs.motion === 'glide', () => ButtonPrefs.set({ motion: 'glide' }));
+            addChoice('checkbox', `Show my last ${CONFIG.QUICK_SAVE_COUNT} saves beside the button`,
+                prefs.showRecent, showRecent => ButtonPrefs.set({ showRecent }));
+            return section;
+        },
+
         _formatShortcutKey(entry) {
             return `${entry.modifiers || 'Alt'} + ${(Shortcuts.get(entry.id) || '').toUpperCase()}`;
         },
@@ -8904,6 +9170,7 @@
                 document.body.style.cursor = 'wait';
                 await Database.waitForLoad();
                 document.body.style.cursor = '';
+                if (this.overlay) return;
             }
 
             this.activeIndex = -1;
@@ -8936,7 +9203,7 @@
         },
 
         closeMenu() {
-            if (this.currentView === 'config' && this.hasUnsavedChanges()) {
+            if (this.overlay && this.currentView === 'config' && this.hasUnsavedChanges()) {
                 if (!confirm("You have unsaved changes. Discard them?")) return;
             }
             this._flushPendingCommentSave();
@@ -8994,12 +9261,12 @@
             this.bindOpenDirectoryHotkey();
 
             if (this.isSilentMode) {
-                Logger.info('Initialized Silent Cloud Worker v35.4');
+                Logger.info('Initialized Silent Cloud Worker v35.7');
                 return;
             }
 
             this.startUI({ isMediaPage: true });
-            Logger.info('Initialized Xiv Media Downloader v35.4');
+            Logger.info('Initialized Xiv Media Downloader v35.7');
         },
 
         isDirectMediaPage() {
