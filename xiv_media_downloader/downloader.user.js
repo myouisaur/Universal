@@ -2,7 +2,7 @@
 // @name         [Universal] Xiv Media Downloader
 // @namespace    https://github.com/myouisaur/Universal
 // @icon         data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23FF4081'%3E%3Cpath d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 11h3l-4 4-4-4h3V8h2v5z'/%3E%3C/svg%3E
-// @version      35.7
+// @version      35.8
 // @description  Organizes, tracks, and saves categorized media files through a centralized overlay.
 // @author       Xiv
 // @match        *://*/*
@@ -4066,8 +4066,8 @@
                     background: rgba(20,20,24,0.45);
                     backdrop-filter: blur(14px) saturate(180%);
                     -webkit-backdrop-filter: blur(14px) saturate(180%);
-                    border: 1px solid rgba(255,255,255,0.18); border-left: 3px solid var(--tm-primary);
-                    color: #fff; padding: 0.55rem 0.85rem; border-radius: 0.9rem;
+                    border: 1px solid rgba(255,255,255,0.18);
+                    color: #fff; padding: 0.55rem 0.85rem 0.7rem; border-radius: 0.9rem;
                     font-size: 0.78rem; font-weight: 500;
                     text-shadow: 0 0 0.25rem rgba(0,0,0,0.8);
                     box-shadow:
@@ -4075,23 +4075,24 @@
                         inset 0 -0.09rem 0 rgba(255,255,255,0.06),
                         0 0.4rem 1.25rem rgba(0,0,0,0.32);
                     display: flex; align-items: center; gap: 0.6rem; pointer-events: auto;
-                    box-sizing: border-box; max-width: min(280px, 100%); will-change: transform, opacity;
+                    box-sizing: border-box; width: 20rem; max-width: calc(100vw - 2rem); position: relative; overflow: hidden; will-change: transform, opacity;
                 }
-                .${CONFIG.UI_PREFIX}-dl-toast { flex-direction: column; align-items: flex-start; gap: 0; padding: 0.55rem 0.75rem 0.7rem; position: relative; overflow: hidden; min-width: min(210px, 100%); }
+                .${CONFIG.UI_PREFIX}-dl-toast { flex-direction: column; align-items: flex-start; gap: 0; padding: 0.55rem 0.75rem 0.7rem; }
                 .${CONFIG.UI_PREFIX}-dl-info  { display: flex; flex-direction: column; gap: 0.2rem; width: 100%; }
                 .${CONFIG.UI_PREFIX}-dl-title  { font-weight: 600; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; max-width: 100%; }
                 .${CONFIG.UI_PREFIX}-dl-status { font-size: 0.7rem; color: rgba(255,255,255,0.8); font-variant-numeric: tabular-nums; }
                 .${CONFIG.UI_PREFIX}-progress-bg   { position: absolute; bottom: 0; left: 0; width: 100%; height: 3px; background: rgba(255,255,255,0.1); }
                 .${CONFIG.UI_PREFIX}-progress-fill { height: 100%; background: var(--tm-primary); border-radius: 2px; }
-                .${CONFIG.UI_PREFIX}-toast.syncing            { border-left-color: var(--tm-warning); }
+                .${CONFIG.UI_PREFIX}-toast:not(.${CONFIG.UI_PREFIX}-dl-toast)::after { content: ''; position: absolute; bottom: 0; left: 0; width: 100%; height: 3px; background: var(--tm-primary); }
+                .${CONFIG.UI_PREFIX}-toast.syncing:not(.${CONFIG.UI_PREFIX}-dl-toast)::after { background: var(--tm-warning); }
+                .${CONFIG.UI_PREFIX}-toast.success:not(.${CONFIG.UI_PREFIX}-dl-toast)::after { background: var(--tm-success); }
+                .${CONFIG.UI_PREFIX}-toast.error:not(.${CONFIG.UI_PREFIX}-dl-toast)::after   { background: var(--tm-danger); }
                 .${CONFIG.UI_PREFIX}-toast.syncing  .${CONFIG.UI_PREFIX}-progress-fill { background: var(--tm-warning); }
-                .${CONFIG.UI_PREFIX}-toast.success            { border-left-color: var(--tm-success); }
                 .${CONFIG.UI_PREFIX}-toast.success  .${CONFIG.UI_PREFIX}-progress-fill { background: var(--tm-success); }
-                .${CONFIG.UI_PREFIX}-toast.error              { border-left-color: var(--tm-danger); }
                 .${CONFIG.UI_PREFIX}-toast.error    .${CONFIG.UI_PREFIX}-progress-fill { background: var(--tm-danger); }
+                .${CONFIG.UI_PREFIX}-countdown-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
                 @keyframes tmToastFadeIn   { from { opacity: 0; transform: translateY(20px) scale(0.95); } to { opacity: 1; transform: translateY(0) scale(1); } }
                 @keyframes tmToastFadeOut  { from { opacity: 1; transform: translateY(0) scale(1); height: auto; } to { opacity: 0; transform: translateY(20px) scale(0.95); margin-top: -10px; } }
-                @keyframes tmCountdownBorder { 0% { border-left-color: var(--tm-success); } 50% { border-left-color: var(--tm-warning); } 100% { border-left-color: var(--tm-danger); } }
                 @keyframes tmCountdownFill   { 0% { background-color: var(--tm-success); } 50% { background-color: var(--tm-warning); } 100% { background-color: var(--tm-danger); } }
                 @keyframes tmCountdownWidth  { 0% { width: 100%; } 100% { width: 0%; } }
                 .${CONFIG.UI_PREFIX}-cancel-btn {
@@ -5473,17 +5474,15 @@
             let actionText = 'Saved!';
             if (!skipCloudSync && CloudAPI.isValid() && !CloudAPI.isRateLimited()) {
                 actionText = 'Queued for Cloud!';
-                toast.style.borderLeftColor = 'var(--tm-warning)';
             } else if (skipCloudSync) {
                 actionText = 'Saved Locally!';
-                toast.style.borderLeftColor = 'var(--tm-danger)';
             }
 
             const duration = CONFIG.AUTO_CLOSE_COUNTDOWN_MS;
             toast.className = `${CONFIG.UI_PREFIX}-toast ${CONFIG.UI_PREFIX}-dl-toast`;
-            toast.style.animation = `tmToastFadeIn 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards, tmCountdownBorder ${duration}ms linear forwards`;
+            toast.style.animation = `tmToastFadeIn 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards`;
             const rowDiv    = document.createElement('div');
-            rowDiv.style.cssText = 'display:flex;justify-content:space-between;align-items:center;width:100%;gap:1rem;';
+            rowDiv.style.cssText = 'display:flex;justify-content:space-between;align-items:center;width:100%;gap:0.75rem;';
             const textSpan  = document.createElement('span');
             textSpan.className = `${CONFIG.UI_PREFIX}-countdown-text`;
             textSpan.style.fontWeight = '500';
@@ -5524,13 +5523,11 @@
                 clearInterval(interval);
                 clearTimeout(closeTimeout);
 
-                const currentBorder = window.getComputedStyle(toast).borderLeftColor;
                 const currentBg = window.getComputedStyle(fill).backgroundColor;
                 const currentWidth = window.getComputedStyle(fill).width;
 
                 toast.style.animation = 'none';
                 fill.style.animation = 'none';
-                toast.style.borderLeftColor = currentBorder;
                 fill.style.backgroundColor = currentBg;
                 fill.style.width = currentWidth;
 
@@ -9261,12 +9258,12 @@
             this.bindOpenDirectoryHotkey();
 
             if (this.isSilentMode) {
-                Logger.info('Initialized Silent Cloud Worker v35.7');
+                Logger.info('Initialized Silent Cloud Worker v35.8');
                 return;
             }
 
             this.startUI({ isMediaPage: true });
-            Logger.info('Initialized Xiv Media Downloader v35.7');
+            Logger.info('Initialized Xiv Media Downloader v35.8');
         },
 
         isDirectMediaPage() {
