@@ -2,7 +2,7 @@
 // @name         [Universal] Xiv Media Downloader
 // @namespace    https://github.com/myouisaur/Universal
 // @icon         data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23FF4081'%3E%3Cpath d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 11h3l-4 4-4-4h3V8h2v5z'/%3E%3C/svg%3E
-// @version      36.7
+// @version      36.8
 // @description  Organizes, tracks, and saves categorized media files through a centralized overlay.
 // @author       Xiv
 // @match        *://*/*
@@ -3949,7 +3949,7 @@
             const glass = `background: rgba(40,40,48,0.55); backdrop-filter: blur(0.6em) saturate(180%) brightness(1.1); -webkit-backdrop-filter: blur(0.6em) saturate(180%) brightness(1.1); border: none; box-shadow: inset 0 0.09em 0 rgba(255,255,255,0.55), inset 0 -0.09em 0 rgba(255,255,255,0.06), 0 0 0 0.03em rgba(255,255,255,0.2), 0 0.4em 1.25em rgba(0,0,0,0.32);`;
             const F = `.${CONFIG.UI_PREFIX}-fab-dock`;
             GM_addStyle(`
-                .${p} { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: ${CONFIG.OVERLAY_Z_INDEX + 5}; display: flex; flex-direction: column; align-items: center; gap: 8px; width: max-content; max-width: calc(100vw - 24px); font: 500 13px/1.4 'Inter', 'Segoe UI', system-ui, sans-serif; color: #fff; }
+                .${p} { position: fixed; top: 12px; left: 50vw; transform: translateX(-50%); z-index: ${CONFIG.OVERLAY_Z_INDEX + 5}; display: flex; flex-direction: column; align-items: center; gap: 8px; width: max-content; max-width: calc(100vw - 24px); font: 500 13px/1.4 'Inter', 'Segoe UI', system-ui, sans-serif; color: #fff; }
                 .${p}:empty { display: none; }
                 .${p} button { font: inherit; color: #fff; background: rgba(255,255,255,0.1); border: none; box-shadow: inset 0 0.08em 0 rgba(255,255,255,0.4), 0 0 0 0.03em rgba(255,255,255,0.2); border-radius: 999px; padding: 5px 12px; cursor: pointer; }
                 .${p} button:hover { background: rgba(255,255,255,0.22); }
@@ -4859,7 +4859,7 @@
                 /* ── Toast Notifications ──────────────────────────────────── */
                 #${CONFIG.UI_PREFIX}-toast-wrapper {
                     position: fixed;
-                    bottom: 2rem; left: 50%; transform: translateX(-50%);
+                    top: calc(100vh - 2rem); left: 50vw; transform: translate(-50%, -100%);
                     width: max-content; max-width: calc(100vw - 2rem);
                     display: flex; flex-direction: column; gap: 0.8rem; z-index: ${CONFIG.OVERLAY_Z_INDEX + 10};
                     pointer-events: none; align-items: center;
@@ -10099,12 +10099,12 @@
             this.bindOpenDirectoryHotkey();
 
             if (this.isSilentMode) {
-                Logger.info('Initialized Silent Cloud Worker v36.7');
+                Logger.info('Initialized Silent Cloud Worker v36.8');
                 return;
             }
 
             this.startUI({ isMediaPage: true });
-            Logger.info('Initialized Xiv Media Downloader v36.7');
+            Logger.info('Initialized Xiv Media Downloader v36.8');
         },
 
         isDirectMediaPage() {
