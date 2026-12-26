@@ -2,7 +2,7 @@
 // @name         [Universal] Xiv Media Downloader
 // @namespace    https://github.com/myouisaur/Universal
 // @icon         data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23FF4081'%3E%3Cpath d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 11h3l-4 4-4-4h3V8h2v5z'/%3E%3C/svg%3E
-// @version      36.3
+// @version      36.7
 // @description  Organizes, tracks, and saves categorized media files through a centralized overlay.
 // @author       Xiv
 // @match        *://*/*
@@ -3963,10 +3963,10 @@
                 .${p}-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
                 .${p}-status { margin: 8px 0; text-align: center; overflow-wrap: anywhere; max-height: 8em; overflow-y: auto; }
                 .${p}-edit { ${glass} display: flex; gap: 10px; align-items: center; padding: 8px 12px; border-radius: 16px; max-width: 28rem; }
-                .${CONFIG.UI_PREFIX}-action-btn.${p}-toggle { flex: 0 0 auto; padding-left: 0.75rem; padding-right: 0.75rem; }
+                .${CONFIG.UI_PREFIX}-action-btn.${p}-toggle { display: flex; align-items: center; justify-content: center; flex: 0 0 auto; padding-left: 0.75rem; padding-right: 0.75rem; }
                 .${CONFIG.UI_PREFIX}-action-btn.${p}-toggle.active { border: 1px solid var(--tm-primary); color: var(--tm-primary); }
-                ${F} .${p}-fab { position: absolute; top: 0.7rem; left: -2.7rem; width: 2.1rem; height: 2.1rem; align-items: center; font-size: 0.62rem; font-weight: 700; }
-                ${F}[data-h="W"] .${p}-fab { left: 4.1rem; }
+                ${F} .${p}-fab { position: absolute; top: 0.7rem; left: -4.95rem; width: 2.1rem; height: 2.1rem; align-items: center; font-size: 0.62rem; font-weight: 700; }
+                ${F}[data-h="W"] .${p}-fab { left: 6.35rem; }
                 ${F} .${p}-fab.active { background: var(--tm-primary); }
                 ${F} .${p}-fab span.${p}-label { position: relative; z-index: 6; }
             `);
@@ -3975,9 +3975,12 @@
                 this.fabButton.type = 'button';
                 this.fabButton.className = `${CONFIG.UI_PREFIX}-quick-pill ${p}-fab`;
                 UI._appendGlassLayers(this.fabButton);
-                this.fabButton.appendChild(this._el('span', 'label', 'ZIP'));
+                const icon = this._el('span', 'label');
+                icon.appendChild(this._icon('1.5rem'));
+                this.fabButton.appendChild(icon);
                 this.fabButton.onclick = () => ZipQueue.toggle();
                 UI.fabDock.appendChild(this.fabButton);
+                SaveDock.init();
             }
             this.root = document.createElement('div');
             this.root.className = p;
@@ -4025,11 +4028,26 @@
             this.refresh();
         },
 
+        // A file with a ZIP label, the letters cut out; takes the button's text color.
+        _icon(size) {
+            const NS = 'http://www.w3.org/2000/svg';
+            const svg = document.createElementNS(NS, 'svg');
+            svg.setAttribute('viewBox', '0 0 24 24');
+            svg.setAttribute('aria-hidden', 'true');
+            svg.style.cssText = `width:${size};height:${size};display:block;fill:currentColor;`;
+            const path = document.createElementNS(NS, 'path');
+            path.setAttribute('fill-rule', 'evenodd');
+            path.setAttribute('d', 'M4 1h11l5 5v4h-2V7h-4V3H6v7H4z M4 22h2v-1h12v1h2v1H4z M2 11h20a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1z M3.5 13H9v1.6L6 17.4h3V19H3.5v-1.6l3-2.8h-3z M10.8 13h2.1v6h-2.1z M14.8 13h3.6a2.2 2.2 0 0 1 0 4.4h-1.6V19h-2z M16.8 14.6v1.2h1.4a.6.6 0 0 0 0-1.2z');
+            svg.appendChild(path);
+            return svg;
+        },
+
         syncToggle(button) {
             if (!button) return;
             const on = ZipQueue.isOn();
             button.classList.toggle('active', on);
             button.setAttribute('aria-pressed', String(on));
+            button.setAttribute('aria-label', 'ZIP mode');
             button.title = on ? 'ZIP mode is on: picks are queued' : 'ZIP mode is off: picks save right away';
         },
 
@@ -4048,6 +4066,7 @@
             const on = ZipQueue.isOn();
             this.syncToggle(UI.zipModeBtn);
             this.syncToggle(this.fabButton);
+            SaveDock.sync();
             if (UI.cartSaveBtn) UI.cartSaveBtn.textContent = ZipQueue.editingId ? 'Update Queue Item' : (on ? 'Add to ZIP' : 'Save Selection');
             UI.renderQuickSaves();
             if (!this.root) return;
@@ -4113,6 +4132,130 @@
             list.scrollTop = scrollTop;
         }
     };
+    // =========================================================
+    // SAVE DOCK ("S" Standard and "C" Custom beside the button)
+    // =========================================================
+    const SaveDock = {
+        buttons: [],
+        box: null,
+        input: null,
+        hint: null,
+        customButton: null,
+
+        isOpen() {
+            return !!this.box && !this.box.hidden;
+        },
+
+        init() {
+            const P = CONFIG.UI_PREFIX;
+            const F = `.${P}-fab-dock`;
+            GM_addStyle(`
+                ${F} .${P}-save-s, ${F} .${P}-save-c { position: absolute; left: -2.25rem; width: 1.65rem; height: 1.65rem; justify-content: center; align-items: center; font-size: 0.72rem; font-weight: 700; }
+                ${F} .${P}-save-s { top: 0; }
+                ${F} .${P}-save-c { top: 1.85rem; }
+                ${F}[data-h="W"] .${P}-save-s, ${F}[data-h="W"] .${P}-save-c { left: 4.1rem; }
+                ${F} .${P}-save-s span.${P}-save-label, ${F} .${P}-save-c span.${P}-save-label { position: relative; z-index: 6; }
+                ${F} .${P}-save-box { position: absolute; top: calc(100% + 0.5rem); right: 0; width: 16rem; box-sizing: border-box; padding: 0.7rem; border-radius: 1.4rem; overflow: hidden; background: rgba(255,255,255,0.14); backdrop-filter: blur(0.5em) saturate(180%) brightness(1.1); -webkit-backdrop-filter: blur(0.5em) saturate(180%) brightness(1.1); box-shadow: inset 0 0.09em 0 rgba(255,255,255,0.75), inset 0 -0.09em 0 rgba(255,255,255,0.06), inset 0.06em 0 0 rgba(255,255,255,0.3), inset -0.06em 0 0 rgba(255,255,255,0.1), 0 0 0 0.03em rgba(255,255,255,0.2), 0 0.4em 1.25em rgba(0,0,0,0.32), 0 0.15em 0.4em rgba(0,0,0,0.2); color: rgba(255,255,255,0.96); text-shadow: 0 0 0.25em rgba(0,0,0,0.85), 0 0.06em 0.19em rgba(0,0,0,0.7); font: 600 0.76rem/1.4 'Inter', -apple-system, sans-serif; z-index: 10; }
+                ${F} .${P}-save-box::before { content: ''; position: absolute; inset: 0; border-radius: inherit; padding: 0.06em; background: linear-gradient(155deg, rgba(255,255,255,0.72) 0%, rgba(255,255,255,0.35) 25%, rgba(255,255,255,0.08) 55%, rgba(255,255,255,0.22) 100%); -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0); mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0); -webkit-mask-composite: xor; mask-composite: exclude; pointer-events: none; z-index: 5; }
+                ${F} .${P}-save-box::after { content: ''; position: absolute; top: 0; left: 0; right: 0; height: 45%; background: radial-gradient(ellipse 75% 70% at 50% -8%, rgba(255,255,255,0.4) 0%, rgba(255,255,255,0.14) 40%, transparent 90%); border-radius: inherit; pointer-events: none; z-index: 5; }
+                ${F} .${P}-save-box[hidden] { display: none; }
+                ${F}[data-h="W"] .${P}-save-box { left: 0; right: auto; }
+                ${F} .${P}-save-box.${P}-above { top: auto; bottom: calc(100% + 0.5rem); }
+                ${F} .${P}-save-box input { position: relative; z-index: 6; width: 100%; box-sizing: border-box; font: inherit; font-size: 0.82rem; color: #fff; text-shadow: inherit; background: rgba(0,0,0,0.25); border: none; border-radius: 999px; padding: 0.55rem 0.85rem; outline: none; box-shadow: inset 0 0.12em 0.3em rgba(0,0,0,0.45), inset 0 -0.06em 0 rgba(255,255,255,0.3); }
+                ${F} .${P}-save-box input::placeholder { color: rgba(255,255,255,0.7); }
+                ${F} .${P}-save-box input:focus { box-shadow: inset 0 0.12em 0.3em rgba(0,0,0,0.45), 0 0 0 0.09em rgba(255,255,255,0.65); }
+                ${F} .${P}-save-hint { position: relative; z-index: 6; margin-top: 0.45rem; padding: 0 0.35rem; font-size: 0.68rem; }
+            `);
+
+            const make = (letter, className, title, onClick) => {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = `${P}-quick-pill ${P}-${className}`;
+                button.title = title;
+                button.setAttribute('aria-label', title);
+                UI._appendGlassLayers(button);
+                const label = document.createElement('span');
+                label.className = `${P}-save-label`;
+                label.textContent = letter;
+                button.appendChild(label);
+                button.onclick = onClick;
+                UI.fabDock.appendChild(button);
+                return button;
+            };
+            const standard = make('S', 'save-s', 'Standard save (original name)', () => {
+                this.close();
+                Downloader.executeStandardSave();
+            });
+            this.customButton = make('C', 'save-c', 'Custom save (type a name)', () => (this.isOpen() ? this.close() : this.open()));
+            this.buttons = [standard, this.customButton];
+
+            this.box = document.createElement('div');
+            this.box.className = `${P}-save-box`;
+            this.box.hidden = true;
+            this.input = document.createElement('input');
+            this.input.type = 'text';
+            this.input.setAttribute('aria-label', 'Custom filename');
+            this.hint = document.createElement('div');
+            this.hint.className = `${P}-save-hint`;
+            UI._appendGlassLayers(this.box);
+            this.box.append(this.input, this.hint);
+            UI.fabDock.appendChild(this.box);
+
+            this.input.addEventListener('keydown', (e) => {
+                e.stopPropagation();
+                if (e.isComposing) return; // Enter that finishes Korean/Japanese typing
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    this.close();
+                } else if (e.key === 'Enter') {
+                    e.preventDefault();
+                    const name = this.input.value.trim();
+                    if (!name) {
+                        this.hint.textContent = 'Type a name first.';
+                        return;
+                    }
+                    this.close();
+                    Downloader.executeCustomSave(name);
+                }
+            });
+            this.input.addEventListener('input', () => this.showHint());
+            document.addEventListener('pointerdown', (e) => {
+                if (this.isOpen() && !this.box.contains(e.target) && !this.customButton.contains(e.target)) this.close();
+            }, true);
+            this.sync();
+        },
+
+        open() {
+            const dock = UI.fabDock.getBoundingClientRect();
+            this.box.classList.toggle(`${CONFIG.UI_PREFIX}-above`, dock.top > window.innerHeight / 2);
+            this.input.value = '';
+            this.input.placeholder = 'Custom filename...';
+            this.showHint();
+            this.box.hidden = false;
+            UI.quickStack.style.visibility = 'hidden';
+            this.input.focus();
+        },
+
+        showHint() {
+            this.hint.textContent = `Enter to ${ZipQueue.isOn() ? 'add to ZIP' : 'save'} · Esc to cancel`;
+        },
+
+        close() {
+            if (!this.isOpen()) return;
+            this.box.hidden = true;
+            UI.quickStack.style.visibility = '';
+        },
+
+        sync() {
+            if (!this.buttons.length) return;
+            const zip = ZipQueue.isOn();
+            const [standard, custom] = this.buttons;
+            standard.title = zip ? 'Add to ZIP with the original name' : 'Standard save (original name)';
+            custom.title = zip ? 'Name it, then add to ZIP' : 'Custom save (type a name)';
+            this.buttons.forEach(b => b.setAttribute('aria-label', b.title));
+        }
+    };
+
     // =========================================================
     // SAVE BUTTON PREFERENCES
     // =========================================================
@@ -5940,6 +6083,7 @@
             const margin = CONFIG.QUICK_SAVE_HOLD_MARGIN_PX;
             const boxes = [this.fab.getBoundingClientRect()];
             if (ZipDock.fabButton) boxes.push(ZipDock.fabButton.getBoundingClientRect());
+            SaveDock.buttons.forEach(button => boxes.push(button.getBoundingClientRect()));
             if (!this.quickStack.hidden) boxes.push(this.quickStack.getBoundingClientRect());
             return x >= Math.min(...boxes.map(box => box.left)) - margin &&
                 x <= Math.max(...boxes.map(box => box.right)) + margin &&
@@ -5949,6 +6093,7 @@
 
         updateFABPosition(cursorX, cursorY) {
             if (!this.fab) return;
+            if (SaveDock.isOpen()) return; // hold still while a name is being typed
             const halfW = window.innerWidth / 2;
             const halfH = window.innerHeight / 2;
             const newQuad = (cursorY < halfH ? 'N' : 'S') + (cursorX < halfW ? 'W' : 'E');
@@ -7912,7 +8057,7 @@
             this.zipModeBtn = document.createElement('button');
             this.zipModeBtn.type = 'button';
             this.zipModeBtn.className = `${CONFIG.UI_PREFIX}-action-btn ${CONFIG.UI_PREFIX}-zip-toggle`;
-            this.zipModeBtn.textContent = 'ZIP';
+            this.zipModeBtn.appendChild(ZipDock._icon('1.5rem'));
             this.zipModeBtn.onclick = () => ZipQueue.toggle();
             btnRow.appendChild(this.zipModeBtn);
             ZipDock.syncToggle(this.zipModeBtn);
@@ -9869,6 +10014,7 @@
             this.recentPanelMode = 'recent';
 
             this.render();
+            SaveDock.close();
             // Fold the queue panel away so it never covers the picker.
             ZipDock._open = false;
             ZipDock.refresh();
@@ -9953,12 +10099,12 @@
             this.bindOpenDirectoryHotkey();
 
             if (this.isSilentMode) {
-                Logger.info('Initialized Silent Cloud Worker v36.3');
+                Logger.info('Initialized Silent Cloud Worker v36.7');
                 return;
             }
 
             this.startUI({ isMediaPage: true });
-            Logger.info('Initialized Xiv Media Downloader v36.3');
+            Logger.info('Initialized Xiv Media Downloader v36.7');
         },
 
         isDirectMediaPage() {
