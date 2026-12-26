@@ -2,7 +2,7 @@
 // @name         [Universal] Xiv Media Downloader
 // @namespace    https://github.com/myouisaur/Universal
 // @icon         data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23FF4081'%3E%3Cpath d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 11h3l-4 4-4-4h3V8h2v5z'/%3E%3C/svg%3E
-// @version      35.8
+// @version      36.3
 // @description  Organizes, tracks, and saves categorized media files through a centralized overlay.
 // @author       Xiv
 // @match        *://*/*
@@ -66,6 +66,16 @@
 
         // UI Identity & Namespacing
         UI_PREFIX: 'xiv-media-dl',
+
+        // ZIP Queue
+        ZIP_QUEUE_KEY: 'xiv_media_dl_zip_queue',
+        ZIP_MODE_KEY: 'xiv_media_dl_zip_mode',
+        ZIP_JOB_KEY: 'xiv_media_dl_zip_job',
+        ZIP_TICKET_KEY: 'xiv_media_dl_zip_tickets',
+        ZIP_PART_MAX_BYTES: 500 * 1024 * 1024, // larger batches are split into several ZIPs
+        ZIP_FETCH_ATTEMPTS: 3,
+        ZIP_FETCH_TIMEOUT_MS: 120000,
+        ZIP_JOB_STALE_MS: 90000,               // background tabs can throttle the heartbeat heavily
         STORAGE_PREFIX: 'xiv_media_dl',
         STORAGE_KEY: 'xiv_media_dl_history',
 
@@ -2749,12 +2759,12 @@
         // interleave with a concurrent sync on this device (see
         // _queueTask/HistoryLock). The fresh read inside the lock means a
         // save can never be lost just because another tab wrote last.
-        _appendHistoryEntries(entries) {
+        _appendHistoryEntries(entries, { allowRepeats = false } = {}) {
             return this._queueTask(() => HistoryLock.withLock(async () => {
                 this.syncFromStorage();
                 const knownKeys = new Set(this._cache.map(item => HistoryMerge.keyOf(item)));
                 const newEntries = entries.filter(entry => {
-                    if (this._isDuplicateSaveAttempt(entry) || knownKeys.has(HistoryMerge.keyOf(entry))) {
+                    if ((!allowRepeats && this._isDuplicateSaveAttempt(entry)) || knownKeys.has(HistoryMerge.keyOf(entry))) {
                         Logger.warn(`Rejected duplicate save attempt for ${entry.n} (${entry.g}) — same item recorded within the last ${CONFIG.DUPLICATE_SAVE_GUARD_MS}ms.`);
                         return false;
                     }
@@ -2770,6 +2780,17 @@
                 UI.refreshSidePanels();
                 UI.refreshDatabaseView();
             }));
+        },
+
+        // One ZIP holds many real files, so the double-fire guard is skipped.
+        // Each file gets its own millisecond (members of one file share it),
+        // otherwise sync would merge same-member files into one row.
+        async recordZipSuccess(picksPerFile) {
+            const start = Date.now() - picksPerFile.length;
+            const entries = picksPerFile.flatMap((picks, i) => picks.map(p => ({ g: p.g, n: p.n, t: start + i })));
+            if (!entries.length) return;
+            await this._appendHistoryEntries(entries, { allowRepeats: true });
+            this.saveCloud().catch(e => Logger.warn(`Post-ZIP cloud sync failed: ${e.message}`));
         },
 
         recordSuccess(group, name) {
@@ -2792,6 +2813,7 @@
         // deleted + new row added", which is exactly what other devices
         // need to hear about.
         renameGroupHistory(oldName, newName) {
+            ZipQueue.rename(oldName, null, newName);
             this._queueTask(() => HistoryLock.withLock(async () => {
                 this.syncFromStorage();
                 let changed = false;
@@ -2812,6 +2834,7 @@
         },
 
         renameMemberHistory(groupName, oldName, newName) {
+            ZipQueue.rename(groupName, oldName, newName);
             this._queueTask(() => HistoryLock.withLock(async () => {
                 this.syncFromStorage();
                 let changed = false;
@@ -3108,8 +3131,7 @@
             }
         },
 
-        generateFileName(group, member) {
-            const ext = this.getExtension();
+        generateFileName(group, member, ext = this.getExtension()) {
             return CONFIG.NAMING_FORMAT
                 .replace('{group}', group)
                 .replace('{member}', member.toLowerCase())
@@ -3117,7 +3139,7 @@
                 .replace('{ext}', ext);
         },
 
-        generateBatchFileName(cart) {
+        generateBatchFileName(cart, ext = this.getExtension()) {
             const groups = {};
             cart.forEach(item => {
                 if (!groups[item.g]) groups[item.g] = [];
@@ -3138,7 +3160,6 @@
                 baseName = parts.join('_');
             }
 
-            const ext = this.getExtension();
             const rand = this.generateRandomString(CONFIG.RANDOM_STRING_LENGTH);
             baseName = baseName.replace(/[\\/:*?"<>|]/g, '');
             return `${baseName}-${rand}.${ext}`;
@@ -3188,6 +3209,7 @@
             if (this._isSaveBlocked()) return;
             if (!cart || cart.length === 0) return;
             const fileName = this.generateBatchFileName(cart);
+            this._lastBatchName = fileName;
             UI.closeMenu();
             this.triggerDownload(window.location.href, fileName, null, null, CONFIG.PROMPT_ON_IDOL_SAVE, false, cart);
         },
@@ -3199,6 +3221,26 @@
         // The toast is created immediately, so the click is visibly
         // acknowledged even while queued behind an earlier save.
         triggerDownload(url, name, groupContext, nameContext, promptUser = true, skipCloudSync = false, cartContext = null, onSuccess = null) {
+            if (ZipQueue.editingId) {
+                const edited = cartContext && cartContext.length > 0 ? cartContext
+                    : (groupContext && nameContext ? [{ g: groupContext, n: nameContext }] : []);
+                const onScreen = url.substring(url.lastIndexOf('/') + 1).split(/[?#]/)[0] || 'download';
+                ZipQueue.applyEdit({ name, picks: edited, isStandard: !edited.length && name === onScreen });
+                if (typeof onSuccess === 'function') onSuccess();
+                return;
+            }
+            if (ZipQueue.isOn()) {
+                const picks = cartContext && cartContext.length > 0 ? cartContext
+                    : (groupContext && nameContext ? [{ g: groupContext, n: nameContext }] : []);
+                // Only idol and batch names can be rebuilt after a rename.
+                const custom = !groupContext && !(cartContext && name === this._lastBatchName);
+                ZipQueue.add({ url, name, picks, custom }).then(added => {
+                    if (!added) return;
+                    if (typeof onSuccess === 'function') onSuccess();
+                    UI.startAutoCloseSequence(false, 'Queued for ZIP!');
+                });
+                return;
+            }
             const displayFileName = name.includes('/') ? name.substring(name.lastIndexOf('/') + 1) : name;
             const toastObj = UI.createDownloadToast(displayFileName);
             const queuePosition = SaveQueue.pendingCount;
@@ -3453,6 +3495,624 @@
         }
     };
 
+    // =========================================================
+    // ZIP ARCHIVE WRITER (store only: media is already compressed)
+    // =========================================================
+    const ZipWriter = {
+        _table: null,
+
+        _crc32(bytes) {
+            if (!this._table) {
+                this._table = new Uint32Array(256);
+                for (let i = 0; i < 256; i++) {
+                    let c = i;
+                    for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+                    this._table[i] = c >>> 0;
+                }
+            }
+            let crc = 0xFFFFFFFF;
+            for (let i = 0; i < bytes.length; i++) crc = this._table[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+            return (crc ^ 0xFFFFFFFF) >>> 0;
+        },
+
+        _record(size, fields) {
+            const view = new DataView(new ArrayBuffer(size));
+            let offset = 0;
+            fields.forEach(([width, value]) => {
+                if (width === 2) view.setUint16(offset, value, true);
+                else view.setUint32(offset, value, true);
+                offset += width;
+            });
+            return new Uint8Array(view.buffer);
+        },
+
+        // files: [{ name, blob }] with unique names, under 4 GB in total.
+        async build(files) {
+            const now = new Date();
+            const time = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+            const date = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+            const UTF8_FLAG = 0x0800;
+            const parts = [];
+            const directory = [];
+            let offset = 0;
+
+            for (const file of files) {
+                const name = new TextEncoder().encode(file.name);
+                const crc = this._crc32(new Uint8Array(await file.blob.arrayBuffer()));
+                const size = file.blob.size;
+                const shared = [[2, 20], [2, UTF8_FLAG], [2, 0], [2, time], [2, date], [4, crc], [4, size], [4, size], [2, name.length], [2, 0]];
+
+                parts.push(this._record(30, [[4, 0x04034b50], ...shared]), name, file.blob);
+                directory.push(this._record(46, [[4, 0x02014b50], [2, 20], ...shared, [2, 0], [2, 0], [2, 0], [4, 0], [4, offset]]), name);
+                offset += 30 + name.length + size;
+            }
+
+            const directorySize = directory.reduce((sum, part) => sum + part.length, 0);
+            const end = this._record(22, [[4, 0x06054b50], [2, 0], [2, 0], [2, files.length], [2, files.length], [4, directorySize], [4, offset], [2, 0]]);
+            return new Blob([...parts, ...directory, end], { type: 'application/zip' });
+        }
+    };
+
+    // =========================================================
+    // ZIP QUEUE (shared by every tab through userscript storage)
+    // =========================================================
+    const ZipQueueLock = createTicketLock(CONFIG.ZIP_TICKET_KEY, 'ZipQueueLock');
+
+    const ZipQueue = {
+        _chain: Promise.resolve(),
+        editingId: null,
+
+        list() {
+            const raw = GM_getValue(CONFIG.ZIP_QUEUE_KEY, '[]');
+            try {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) return parsed.filter(i => i && i.id && i.url && i.name && Array.isArray(i.picks));
+                throw new Error('not a list');
+            } catch (e) {
+                // Keep a copy before anything can overwrite it.
+                GM_setValue(`${CONFIG.ZIP_QUEUE_KEY}_backup`, raw);
+                Logger.error('ZipQueue: unreadable queue, a backup copy was kept', e);
+                return [];
+            }
+        },
+
+        isOn() {
+            return GM_getValue(CONFIG.ZIP_MODE_KEY, false) === true;
+        },
+
+        toggle() {
+            GM_setValue(CONFIG.ZIP_MODE_KEY, !this.isOn());
+            ZipDock.onModeChange();
+        },
+
+        // Every change to shared state is serialized, both inside this tab
+        // and across tabs, so two quick adds cannot overwrite each other.
+        _locked(task) {
+            const run = this._chain.then(() => ZipQueueLock.withLock(async () => task()));
+            this._chain = run.catch(() => {});
+            return run;
+        },
+
+        _update(change) {
+            return this._locked(() => {
+                const next = change(this.list());
+                GM_setValue(CONFIG.ZIP_QUEUE_KEY, JSON.stringify(next));
+                ZipDock.refresh();
+            });
+        },
+
+        // The same Facebook file can carry different query tokens per visit.
+        _identity(url) {
+            try {
+                const parsed = new URL(url);
+                return `${parsed.origin}${parsed.pathname}`;
+            } catch (e) {
+                return url;
+            }
+        },
+
+        async add({ url, name, picks, custom }) {
+            if (!/^https?:/i.test(url)) {
+                UI.showToast('This file cannot be queued. Turn ZIP mode off and save it normally.', 'error');
+                return false;
+            }
+            const item = {
+                id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
+                url,
+                name: name.substring(name.lastIndexOf('/') + 1),
+                picks: picks.map(p => ({ g: p.g, n: p.n })),
+                custom,
+                at: Date.now()
+            };
+            let duplicate = false;
+            try {
+                await this._update(items => {
+                    duplicate = items.some(i => this._identity(i.url) === this._identity(url));
+                    return duplicate ? items : items.concat(item);
+                });
+            } catch (e) {
+                Logger.error('ZipQueue: could not add file', e);
+                UI.showToast('Could not add to the ZIP queue. Please try again.', 'error');
+                return false;
+            }
+            if (duplicate) {
+                UI.showToast('Already in the ZIP queue. Remove it there to change the pick.', 'info');
+                return false;
+            }
+            UI.showToast(`Added to ZIP queue (${this.list().length}).`, 'success');
+            return true;
+        },
+
+        // Opens the picker for one queued file. The next pick replaces its
+        // members instead of saving the file on screen.
+        async startEdit(id) {
+            const item = this.list().find(i => i.id === id);
+            if (!item || ZipJob.running) return;
+            if (UI.overlay) UI.closeMenu();
+            if (UI.overlay) return; // the person kept unsaved settings open
+            await UI.showMenu();
+            this.editingId = id;
+            ZipDock._open = false;
+            if (item.picks.length > 1 && UI.multiSelectBtn) {
+                UI.multiSelectBtn.onclick();
+                UI.cart = item.picks.map(p => ({ g: p.g, n: p.n }));
+                UI.renderCart();
+            }
+            ZipDock.refresh();
+        },
+
+        cancelEdit() {
+            this.editingId = null;
+            ZipDock._open = true;
+            ZipDock.refresh();
+        },
+
+        async applyEdit({ name, picks, isStandard }) {
+            const id = this.editingId;
+            this.editingId = null;
+            ZipDock._open = true;
+            let found = false;
+            try {
+                await this._update(items => items.map(item => {
+                    if (item.id !== id) return item;
+                    found = true;
+                    // The new name keeps the queued file's own type.
+                    const ext = item.name.substring(item.name.lastIndexOf('.') + 1);
+                    let next;
+                    if (picks.length === 1) next = Downloader.generateFileName(picks[0].g, picks[0].n, ext);
+                    else if (picks.length > 1) next = Downloader.generateBatchFileName(picks, ext);
+                    else if (isStandard) next = new URL(item.url).pathname.split('/').pop() || item.name;
+                    else next = name.replace(/\.[^.]*$/, `.${ext}`);
+                    const custom = !isStandard && name !== Downloader._lastBatchName && picks.length === 0;
+                    return { ...item, name: next, picks: picks.map(p => ({ g: p.g, n: p.n })), custom: custom || isStandard, at: Date.now() };
+                }));
+                UI.showToast(found ? 'Queue item updated.' : 'That file is no longer in the queue.', found ? 'success' : 'error');
+            } catch (e) {
+                Logger.error('ZipQueue: edit failed', e);
+                UI.showToast('Could not update the queue item.', 'error');
+            }
+        },
+
+        // 5. Queued picks join the floating button's recent list right away.
+        quickPicks(history) {
+            const queued = this.isOn()
+                ? this.list().sort((x, y) => (y.at || 0) - (x.at || 0)).flatMap(i => i.picks)
+                : [];
+            const seen = new Set();
+            return queued.concat(history).filter(p => {
+                const key = `${p.g}|${p.n}`;
+                if (seen.has(key)) return false;
+                seen.add(key);
+                return true;
+            });
+        },
+
+        remove(ids) {
+            return this._update(items => items.filter(i => !ids.includes(i.id)));
+        },
+
+        // Keeps queued picks and filenames in step with database renames.
+        rename(groupName, oldName, newName) {
+            const isGroup = oldName === null;
+            return this._update(items => items.map(item => {
+                let changed = false;
+                const picks = item.picks.map(p => {
+                    if (p.g !== groupName || (!isGroup && p.n !== oldName)) return p;
+                    changed = true;
+                    return isGroup ? { g: newName, n: p.n } : { g: p.g, n: newName };
+                });
+                if (!changed) return item;
+                if (item.custom) return { ...item, picks };
+                const ext = item.name.substring(item.name.lastIndexOf('.') + 1);
+                const name = picks.length === 1
+                    ? Downloader.generateFileName(picks[0].g, picks[0].n, ext)
+                    : Downloader.generateBatchFileName(picks, ext);
+                return { ...item, picks, name };
+            })).catch(e => Logger.error('ZipQueue: rename failed', e));
+        }
+    };
+
+    // =========================================================
+    // ZIP JOB (fetch, pack, save, then record history)
+    // =========================================================
+    const ZipJob = {
+        running: false,
+        status: '',
+        _token: null,
+        _heartbeat: null,
+
+        async _claim() {
+            const token = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+            let claimed = false;
+            await ZipQueue._locked(() => {
+                const held = GM_getValue(CONFIG.ZIP_JOB_KEY, null);
+                if (held && Date.now() - held.time < CONFIG.ZIP_JOB_STALE_MS) return;
+                GM_setValue(CONFIG.ZIP_JOB_KEY, { token, time: Date.now() });
+                claimed = true;
+            });
+            if (!claimed) return false;
+            this._token = token;
+            this._heartbeat = setInterval(() => GM_setValue(CONFIG.ZIP_JOB_KEY, { token, time: Date.now() }), 2000);
+            return true;
+        },
+
+        _release() {
+            clearInterval(this._heartbeat);
+            const held = GM_getValue(CONFIG.ZIP_JOB_KEY, null);
+            if (held && held.token === this._token) GM_deleteValue(CONFIG.ZIP_JOB_KEY);
+        },
+
+        _setStatus(text) {
+            this.status = text;
+            ZipDock.refresh();
+        },
+
+        _fetchOnce(url) {
+            return new Promise((resolve, reject) => {
+                GM_xmlhttpRequest({
+                    method: 'GET',
+                    url,
+                    responseType: 'blob',
+                    timeout: CONFIG.ZIP_FETCH_TIMEOUT_MS,
+                    onload: (res) => {
+                        const blob = res.response;
+                        if (res.status < 200 || res.status >= 300) reject(new Error(`HTTP ${res.status}`));
+                        // Expired links can answer with an error page.
+                        else if (!blob || !blob.size || /^(text\/|application\/(json|xml))/i.test(blob.type)) reject(new Error('Not a media file'));
+                        else resolve(blob);
+                    },
+                    onerror: () => reject(new Error('Network failure')),
+                    ontimeout: () => reject(new Error('Timed out'))
+                });
+            });
+        },
+
+        async _fetch(url) {
+            for (let attempt = 1; ; attempt++) {
+                try {
+                    return await this._fetchOnce(url);
+                } catch (e) {
+                    if (attempt >= CONFIG.ZIP_FETCH_ATTEMPTS) throw e;
+                    await new Promise(resolve => setTimeout(resolve, 800 * attempt));
+                }
+            }
+        },
+
+        _uniqueName(name, used) {
+            const dot = name.lastIndexOf('.');
+            let candidate = name;
+            for (let i = 2; used.has(candidate.toLowerCase()); i++) {
+                candidate = `${name.slice(0, dot)}-${i}${name.slice(dot)}`;
+            }
+            used.add(candidate.toLowerCase());
+            return candidate;
+        },
+
+        _anchorSave(blobUrl, name) {
+            const a = document.createElement('a');
+            a.href = blobUrl;
+            a.download = name;
+            a.click();
+        },
+
+        _gmSave(blob, name) {
+            return DialogBroker.withLock(() => new Promise(resolve => {
+                try {
+                    GM_download({
+                        url: blob,
+                        name,
+                        saveAs: true,
+                        onload: () => resolve({ ok: true }),
+                        onerror: (e) => resolve({ ok: false, reason: (e && e.error) || 'unknown' })
+                    });
+                } catch (e) {
+                    resolve({ ok: false, reason: e.message });
+                }
+            }));
+        },
+
+        // True only when the file is known (or confirmed) to be saved.
+        async _save(blob, name) {
+            this._setStatus('Waiting for the save window...');
+            const result = await this._gmSave(blob, name);
+            if (result.ok) return true;
+
+            Logger.warn(`ZipJob: save not completed (${result.reason})`);
+            const retry = await ZipDock.ask(`The ZIP was not saved (${result.reason}).`, 'Try browser download', 'Keep in queue');
+            if (!retry) return false;
+
+            const blobUrl = URL.createObjectURL(blob);
+            this._anchorSave(blobUrl, name);
+            const saved = await ZipDock.ask('Did the ZIP finish saving?', 'Yes, it saved', 'No, keep queue');
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+            return saved;
+        },
+
+        async run() {
+            if (this.running) return;
+            this.running = true;
+            const warnOnClose = (e) => { e.preventDefault(); e.returnValue = ''; };
+            const releaseOnExit = () => this._release();
+            let claimed = false;
+            try {
+                claimed = await this._claim();
+                if (!claimed) {
+                    this._setStatus('Another tab is already building a ZIP.');
+                    return;
+                }
+                window.addEventListener('beforeunload', warnOnClose);
+                window.addEventListener('pagehide', releaseOnExit);
+                await this._process(ZipQueue.list());
+            } catch (e) {
+                Logger.error('ZipJob failed', e);
+                this._setStatus(`ZIP failed: ${e.message}. Your queue was kept.`);
+            } finally {
+                window.removeEventListener('beforeunload', warnOnClose);
+                window.removeEventListener('pagehide', releaseOnExit);
+                if (claimed) this._release();
+                this.running = false;
+                ZipDock.refresh();
+            }
+        },
+
+        async _process(items) {
+            const used = new Set();
+            const failed = [];
+            let part = [];
+            let partBytes = 0;
+            let partNumber = 1;
+            let savedCount = 0;
+            let acceptedFailures = 0;
+            const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
+
+            // Saves the current part. Returns false when the job should stop.
+            const flush = async (isLast) => {
+                if (!part.length) return true;
+                if (failed.length > acceptedFailures) {
+                    const go = await ZipDock.ask(`${failed.length} file(s) could not be fetched. Save the other ${part.length}?`, 'Save them', 'Cancel');
+                    if (!go) return false;
+                    acceptedFailures = failed.length;
+                }
+                this._setStatus('Packing ZIP...');
+                const suffix = isLast && partNumber === 1 ? '' : `-part${partNumber}`;
+                const blob = await ZipWriter.build(part.map(p => ({ name: p.name, blob: p.blob })));
+                if (!await this._save(blob, `media-${stamp}${suffix}.zip`)) return false;
+
+                // History first: if it fails, the items stay queued.
+                await Storage.recordZipSuccess(part.map(p => p.item.picks));
+                await ZipQueue.remove(part.map(p => p.item.id));
+                savedCount += part.length;
+                partNumber++;
+                part = [];
+                partBytes = 0;
+                return true;
+            };
+
+            for (let i = 0; i < items.length; i++) {
+                const item = items[i];
+                this._setStatus(`Fetching ${i + 1} of ${items.length}...`);
+                let blob;
+                try {
+                    blob = await this._fetch(item.url);
+                    if (blob.size >= 0xF0000000) throw new Error('Too large for a ZIP');
+                } catch (e) {
+                    failed.push(`${item.name} (${e.message})`);
+                    continue;
+                }
+                if (part.length && partBytes + blob.size > CONFIG.ZIP_PART_MAX_BYTES) {
+                    if (!await flush(false)) {
+                        this._setStatus(`Stopped. ${savedCount} saved, the rest is still queued.`);
+                        return;
+                    }
+                }
+                part.push({ item, blob, name: this._uniqueName(item.name, used) });
+                partBytes += blob.size;
+            }
+
+            const completed = await flush(true);
+            const failureText = failed.length ? ` Not fetched, still queued: ${failed.join(', ')}` : '';
+            this._setStatus(`${completed ? 'Done.' : 'Stopped.'} ${savedCount} saved.${failureText}`);
+        }
+    };
+
+    // =========================================================
+    // ZIP DOCK (status chip and queue panel, media pages only)
+    // =========================================================
+    const ZipDock = {
+        root: null,
+        fabButton: null,
+        _open: false,
+        _question: null,
+
+        init() {
+            const p = `${CONFIG.UI_PREFIX}-zip`;
+            const glass = `background: rgba(40,40,48,0.55); backdrop-filter: blur(0.6em) saturate(180%) brightness(1.1); -webkit-backdrop-filter: blur(0.6em) saturate(180%) brightness(1.1); border: none; box-shadow: inset 0 0.09em 0 rgba(255,255,255,0.55), inset 0 -0.09em 0 rgba(255,255,255,0.06), 0 0 0 0.03em rgba(255,255,255,0.2), 0 0.4em 1.25em rgba(0,0,0,0.32);`;
+            const F = `.${CONFIG.UI_PREFIX}-fab-dock`;
+            GM_addStyle(`
+                .${p} { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: ${CONFIG.OVERLAY_Z_INDEX + 5}; display: flex; flex-direction: column; align-items: center; gap: 8px; width: max-content; max-width: calc(100vw - 24px); font: 500 13px/1.4 'Inter', 'Segoe UI', system-ui, sans-serif; color: #fff; }
+                .${p}:empty { display: none; }
+                .${p} button { font: inherit; color: #fff; background: rgba(255,255,255,0.1); border: none; box-shadow: inset 0 0.08em 0 rgba(255,255,255,0.4), 0 0 0 0.03em rgba(255,255,255,0.2); border-radius: 999px; padding: 5px 12px; cursor: pointer; }
+                .${p} button:hover { background: rgba(255,255,255,0.22); }
+                .${p} button:disabled { opacity: 0.4; cursor: default; }
+                .${p} .${p}-chip { ${glass} padding: 7px 16px; }
+                .${p}-panel { ${glass} box-sizing: border-box; width: 28rem; max-width: 100%; padding: 12px; border-radius: 16px; }
+                .${p}-list { max-height: 45vh; overflow-y: auto; margin-bottom: 8px; }
+                .${p}-row { display: flex; gap: 8px; align-items: center; padding: 4px 2px; }
+                .${p}-thumb { width: 40px; height: 40px; flex-shrink: 0; object-fit: cover; border-radius: 8px; background: rgba(255,255,255,0.1); display: flex; align-items: center; justify-content: center; }
+                .${p}-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+                .${p}-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
+                .${p}-status { margin: 8px 0; text-align: center; overflow-wrap: anywhere; max-height: 8em; overflow-y: auto; }
+                .${p}-edit { ${glass} display: flex; gap: 10px; align-items: center; padding: 8px 12px; border-radius: 16px; max-width: 28rem; }
+                .${CONFIG.UI_PREFIX}-action-btn.${p}-toggle { flex: 0 0 auto; padding-left: 0.75rem; padding-right: 0.75rem; }
+                .${CONFIG.UI_PREFIX}-action-btn.${p}-toggle.active { border: 1px solid var(--tm-primary); color: var(--tm-primary); }
+                ${F} .${p}-fab { position: absolute; top: 0.7rem; left: -2.7rem; width: 2.1rem; height: 2.1rem; align-items: center; font-size: 0.62rem; font-weight: 700; }
+                ${F}[data-h="W"] .${p}-fab { left: 4.1rem; }
+                ${F} .${p}-fab.active { background: var(--tm-primary); }
+                ${F} .${p}-fab span.${p}-label { position: relative; z-index: 6; }
+            `);
+            if (UI.fabDock) {
+                this.fabButton = document.createElement('button');
+                this.fabButton.type = 'button';
+                this.fabButton.className = `${CONFIG.UI_PREFIX}-quick-pill ${p}-fab`;
+                UI._appendGlassLayers(this.fabButton);
+                this.fabButton.appendChild(this._el('span', 'label', 'ZIP'));
+                this.fabButton.onclick = () => ZipQueue.toggle();
+                UI.fabDock.appendChild(this.fabButton);
+            }
+            this.root = document.createElement('div');
+            this.root.className = p;
+            document.documentElement.appendChild(this.root);
+            if (typeof GM_addValueChangeListener === 'function') {
+                GM_addValueChangeListener(CONFIG.ZIP_QUEUE_KEY, () => this.refresh());
+                GM_addValueChangeListener(CONFIG.ZIP_MODE_KEY, () => this.onModeChange());
+            }
+            this.refresh();
+        },
+
+        ask(message, yesLabel, noLabel) {
+            return new Promise(resolve => {
+                this._open = true;
+                this._question = {
+                    message, yesLabel, noLabel,
+                    answer: (value) => { this._question = null; this.refresh(); resolve(value); }
+                };
+                this.refresh();
+            });
+        },
+
+        _el(tag, className, text) {
+            const el = document.createElement(tag);
+            if (className) el.className = `${CONFIG.UI_PREFIX}-zip-${className}`;
+            if (text) el.textContent = text;
+            return el;
+        },
+
+        _button(label, onClick, disabled = false) {
+            const button = this._el('button', '', label);
+            button.type = 'button';
+            button.disabled = disabled;
+            button.onclick = onClick;
+            return button;
+        },
+
+        // Turning ZIP mode off folds the panel, unless it is still needed
+        // for a running ZIP or an unanswered question.
+        onModeChange() {
+            if (!ZipQueue.isOn() && !ZipJob.running && !this._question) {
+                this._open = false;
+                ZipJob.status = '';
+            }
+            this.refresh();
+        },
+
+        syncToggle(button) {
+            if (!button) return;
+            const on = ZipQueue.isOn();
+            button.classList.toggle('active', on);
+            button.setAttribute('aria-pressed', String(on));
+            button.title = on ? 'ZIP mode is on: picks are queued' : 'ZIP mode is off: picks save right away';
+        },
+
+        _thumb(item) {
+            const fallback = () => this._el('span', 'thumb', '\u25B6');
+            if (/\.(mp4|webm|mov|m4v)$/i.test(item.name)) return fallback();
+            const img = this._el('img', 'thumb');
+            img.alt = '';
+            img.onerror = () => img.replaceWith(fallback());
+            img.src = item.url;
+            return img;
+        },
+
+        // Also relabels the picker's own buttons while it is open.
+        refresh() {
+            const on = ZipQueue.isOn();
+            this.syncToggle(UI.zipModeBtn);
+            this.syncToggle(this.fabButton);
+            if (UI.cartSaveBtn) UI.cartSaveBtn.textContent = ZipQueue.editingId ? 'Update Queue Item' : (on ? 'Add to ZIP' : 'Save Selection');
+            UI.renderQuickSaves();
+            if (!this.root) return;
+
+            const items = ZipQueue.list();
+            // Nothing left to show: removing the last file also closes it.
+            if (!on && !items.length && !ZipJob.running && !this._question && !ZipJob.status) this._open = false;
+            const scrollTop = this.root.querySelector(`.${CONFIG.UI_PREFIX}-zip-list`)?.scrollTop || 0;
+            this.root.textContent = '';
+            const editing = ZipQueue.editingId && items.find(i => i.id === ZipQueue.editingId);
+            if (editing) {
+                const bar = this._el('div', 'edit');
+                bar.append(this._thumb(editing), this._el('span', 'name', `Pick again for ${editing.name}`),
+                    this._button('Cancel', () => UI.closeMenu()));
+                this.root.appendChild(bar);
+                return;
+            }
+            if (!on && !items.length && !this.running && !this._open) return;
+
+            const chip = this._button(`ZIP ${on ? 'on' : 'off'} · ${items.length} queued`, () => {
+                this._open = !this._open;
+                this.refresh();
+            });
+            chip.className = `${CONFIG.UI_PREFIX}-zip-chip`;
+            this.root.appendChild(chip);
+            if (!this._open) return;
+
+            const panel = this._el('div', 'panel');
+            const list = this._el('div', 'list');
+            items.forEach(item => {
+                const row = this._el('div', 'row');
+                const name = this._el('span', 'name', item.name);
+                name.title = item.name;
+                row.append(this._thumb(item), name,
+                    this._button('Edit', () => ZipQueue.startEdit(item.id), ZipJob.running),
+                    this._button('Remove', () => ZipQueue.remove([item.id]), ZipJob.running));
+                list.appendChild(row);
+            });
+            panel.appendChild(list);
+            if (ZipJob.status) panel.appendChild(this._el('div', 'status', ZipJob.status));
+
+            const actions = this._el('div', 'actions');
+            const question = this._question;
+            if (question) {
+                panel.appendChild(this._el('div', 'status', question.message));
+                actions.append(
+                    this._button(question.yesLabel, () => question.answer(true)),
+                    this._button(question.noLabel, () => question.answer(false))
+                );
+            } else {
+                actions.append(
+                    this._button('Download ZIP', () => ZipJob.run(), ZipJob.running || !items.length),
+                    this._button(`Turn ZIP mode ${on ? 'off' : 'on'}`, () => ZipQueue.toggle()),
+                    this._button('Clear', async () => {
+                        if (await this.ask(`Remove all ${items.length} queued file(s)?`, 'Remove all', 'Cancel')) {
+                            await ZipQueue.remove(items.map(i => i.id));
+                        }
+                    }, ZipJob.running || !items.length)
+                );
+            }
+            panel.appendChild(actions);
+            this.root.appendChild(panel);
+            list.scrollTop = scrollTop;
+        }
+    };
     // =========================================================
     // SAVE BUTTON PREFERENCES
     // =========================================================
@@ -5205,7 +5865,7 @@
         renderQuickSaves() {
             if (!this.quickStack) return;
             const items = ButtonPrefs.get().showRecent
-                ? Storage.getRecentStats().slice(0, CONFIG.QUICK_SAVE_COUNT)
+                ? ZipQueue.quickPicks(Storage.getRecentStats()).slice(0, CONFIG.QUICK_SAVE_COUNT)
                 : [];
 
             // Skip identical rebuilds so background syncs never steal focus or flicker.
@@ -5250,6 +5910,16 @@
                 this._openGroupFromQuickSave(pill.dataset.group);
                 return;
             }
+            if (e.ctrlKey || e.metaKey) {
+                const pick = { g: pill.dataset.group, n: pill.dataset.member };
+                this.showMenu().then(() => {
+                    this._startMultiSelectOnCtrl({ ctrlKey: true });
+                    if (!this.isMultiSelectMode || this.cart.some(c => c.g === pick.g && c.n === pick.n)) return;
+                    this.cart.push(pick);
+                    this.renderCart();
+                }).catch(err => Logger.error('Could not start multi-select from a recent pill.', err));
+                return;
+            }
             // A double-click must not queue the same file twice.
             const now = Date.now();
             if (now - this._lastQuickSaveAt < CONFIG.DUPLICATE_SAVE_GUARD_MS) return;
@@ -5269,6 +5939,7 @@
         _isNearFab(x, y) {
             const margin = CONFIG.QUICK_SAVE_HOLD_MARGIN_PX;
             const boxes = [this.fab.getBoundingClientRect()];
+            if (ZipDock.fabButton) boxes.push(ZipDock.fabButton.getBoundingClientRect());
             if (!this.quickStack.hidden) boxes.push(this.quickStack.getBoundingClientRect());
             return x >= Math.min(...boxes.map(box => box.left)) - margin &&
                 x <= Math.max(...boxes.map(box => box.right)) + margin &&
@@ -5466,7 +6137,7 @@
             }, 3000);
         },
 
-        startAutoCloseSequence(skipCloudSync = false) {
+        startAutoCloseSequence(skipCloudSync = false, label = null) {
             this.manageToastCount();
             let toast = document.createElement('div');
             if (this.toastContainer) this.toastContainer.appendChild(toast);
@@ -5477,6 +6148,7 @@
             } else if (skipCloudSync) {
                 actionText = 'Saved Locally!';
             }
+            if (label) actionText = label;
 
             const duration = CONFIG.AUTO_CLOSE_COUNTDOWN_MS;
             toast.className = `${CONFIG.UI_PREFIX}-toast ${CONFIG.UI_PREFIX}-dl-toast`;
@@ -5876,6 +6548,7 @@
                     const index = parseInt(itemEl.dataset.index, 10);
                     const itemData = this.sidePanels['recent'].data[index];
 
+                    this._startMultiSelectOnCtrl(e);
                     if (this.isMultiSelectMode) {
                         const idx = this.cart.findIndex(c => c.g === itemData.g && c.n === itemData.n);
                         if (idx === -1) {
@@ -6253,6 +6926,7 @@
                         return;
                     }
 
+                    this._startMultiSelectOnCtrl(e);
                     if (this.isMultiSelectMode) {
                         const idx = this.cart.findIndex(c => c.g === itemData.g && c.n === itemData.n);
                         if (idx === -1) {
@@ -7140,7 +7814,7 @@
                 if (!itemEl) return;
                 const index = parseInt(itemEl.dataset.index, 10);
                 if (!isNaN(index) && this.currentListData[index]) {
-                    this.handleItemClick(this.currentListData[index]);
+                    this.handleItemClick(this.currentListData[index], e);
                 }
             });
 
@@ -7158,7 +7832,7 @@
 
             this.footerMainRow = document.createElement('div');
             this.footerMainRow.style.display = 'flex';
-            this.footerMainRow.style.gap = '1rem';
+            this.footerMainRow.style.gap = '0.5rem';
             this.footerMainRow.style.width = '100%';
             this.footerMainRow.style.alignItems = 'center';
             const footerLeftControls = document.createElement('div');
@@ -7235,6 +7909,13 @@
 
             btnRow.appendChild(this.stdSaveBtn);
             btnRow.appendChild(this.customBtn);
+            this.zipModeBtn = document.createElement('button');
+            this.zipModeBtn.type = 'button';
+            this.zipModeBtn.className = `${CONFIG.UI_PREFIX}-action-btn ${CONFIG.UI_PREFIX}-zip-toggle`;
+            this.zipModeBtn.textContent = 'ZIP';
+            this.zipModeBtn.onclick = () => ZipQueue.toggle();
+            btnRow.appendChild(this.zipModeBtn);
+            ZipDock.syncToggle(this.zipModeBtn);
             this.footerMainRow.appendChild(footerLeftControls);
             this.footerMainRow.appendChild(btnRow);
 
@@ -8381,7 +9062,15 @@
             document.addEventListener('keydown', captureHandler, true);
         },
 
-        handleItemClick(itemData) {
+        // Windows-style: Ctrl+click (Cmd on macOS) on a member starts
+        // multi-select. The click then carries on and selects that member.
+        _startMultiSelectOnCtrl(e) {
+            if (!e || !(e.ctrlKey || e.metaKey)) return;
+            if (this.isMultiSelectMode || this.isBrowseOnly || this.isManageMode) return;
+            if (this.multiSelectBtn) this.multiSelectBtn.onclick();
+        },
+
+        handleItemClick(itemData, event) {
             if (itemData.type === 'group') {
                 this.selectedGroup = itemData.group;
                 this.currentView = 'members';
@@ -8389,6 +9078,7 @@
                 this.searchInput.value = '';
                 this.updateListData('');
             } else {
+                this._startMultiSelectOnCtrl(event);
                 if (this.isMultiSelectMode) {
                     const idx = this.cart.findIndex(c => c.g === itemData.group && c.n === itemData.member);
                     if (idx === -1) {
@@ -9069,7 +9759,7 @@
             cartFooter.style.paddingTop = '1rem';
             this.cartSaveBtn = document.createElement('button');
             this.cartSaveBtn.className = `${CONFIG.UI_PREFIX}-settings-save-btn`;
-            this.cartSaveBtn.textContent = 'Save Selection';
+            this.cartSaveBtn.textContent = ZipQueue.editingId ? 'Update Queue Item' : (ZipQueue.isOn() ? 'Add to ZIP' : 'Save Selection');
             this.cartSaveBtn.disabled = true;
             this.cartSaveBtn.onclick = () => {
                 if (this.cart.length > 0) {
@@ -9179,6 +9869,9 @@
             this.recentPanelMode = 'recent';
 
             this.render();
+            // Fold the queue panel away so it never covers the picker.
+            ZipDock._open = false;
+            ZipDock.refresh();
             if (browseOnly) {
                 this.showToast('Directory mode: pick a name to see their links. Nothing is saved from here.', 'info');
             }
@@ -9206,6 +9899,8 @@
             this._flushPendingCommentSave();
             if (this.overlay) {
                 this.exitMultiSelectMode();
+                const editing = ZipQueue.editingId;
+                if (editing) queueMicrotask(() => { if (ZipQueue.editingId === editing) ZipQueue.cancelEdit(); });
                 this.overlay.remove();
                 this.overlay = null;
                 document.body.style.overflow = this._previousBodyOverflow || '';
@@ -9258,12 +9953,12 @@
             this.bindOpenDirectoryHotkey();
 
             if (this.isSilentMode) {
-                Logger.info('Initialized Silent Cloud Worker v35.8');
+                Logger.info('Initialized Silent Cloud Worker v36.3');
                 return;
             }
 
             this.startUI({ isMediaPage: true });
-            Logger.info('Initialized Xiv Media Downloader v35.8');
+            Logger.info('Initialized Xiv Media Downloader v36.3');
         },
 
         isDirectMediaPage() {
@@ -9288,6 +9983,7 @@
             if (!isMediaPage) return;
 
             this.bindMediaPageEvents();
+            ZipDock.init();
             SaveLedger.sweepStale();
 
             setInterval(() => {
