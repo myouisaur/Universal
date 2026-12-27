@@ -2,7 +2,7 @@
 // @name         [Universal] Xiv Media Downloader
 // @namespace    https://github.com/myouisaur/Universal
 // @icon         data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23FF4081'%3E%3Cpath d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 11h3l-4 4-4-4h3V8h2v5z'/%3E%3C/svg%3E
-// @version      36.8
+// @version      36.9
 // @description  Organizes, tracks, and saves categorized media files through a centralized overlay.
 // @author       Xiv
 // @match        *://*/*
@@ -3959,6 +3959,9 @@
                 .${p}-list { max-height: 45vh; overflow-y: auto; margin-bottom: 8px; }
                 .${p}-row { display: flex; gap: 8px; align-items: center; padding: 4px 2px; }
                 .${p}-thumb { width: 40px; height: 40px; flex-shrink: 0; object-fit: cover; border-radius: 8px; background: rgba(255,255,255,0.1); display: flex; align-items: center; justify-content: center; }
+                .${p}-thumb-link { display: flex; flex-shrink: 0; border-radius: 8px; color: #fff; text-decoration: none; cursor: pointer; transition: opacity 0.15s ease, transform 0.15s ease; }
+                .${p}-thumb-link:hover { opacity: 0.8; transform: scale(1.08); }
+                .${p}-thumb-link:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
                 .${p}-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
                 .${p}-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
                 .${p}-status { margin: 8px 0; text-align: center; overflow-wrap: anywhere; max-height: 8em; overflow-y: auto; }
@@ -4051,7 +4054,22 @@
             button.title = on ? 'ZIP mode is on: picks are queued' : 'ZIP mode is off: picks save right away';
         },
 
+        // Links to the queued URL untouched: CDN query tokens are what
+        // make it load.
         _thumb(item) {
+            const preview = this._preview(item);
+            if (!/^https?:/i.test(item.url)) return preview;
+            const link = this._el('a', 'thumb-link');
+            link.href = item.url;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.title = 'Open in new tab';
+            link.setAttribute('aria-label', `Open ${item.name} in a new tab`);
+            link.appendChild(preview);
+            return link;
+        },
+
+        _preview(item) {
             const fallback = () => this._el('span', 'thumb', '\u25B6');
             if (/\.(mp4|webm|mov|m4v)$/i.test(item.name)) return fallback();
             const img = this._el('img', 'thumb');
