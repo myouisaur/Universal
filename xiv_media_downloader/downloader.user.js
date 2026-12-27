@@ -2,7 +2,7 @@
 // @name         [Universal] Xiv Media Downloader
 // @namespace    https://github.com/myouisaur/Universal
 // @icon         data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23FF4081'%3E%3Cpath d='M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 11h3l-4 4-4-4h3V8h2v5z'/%3E%3C/svg%3E
-// @version      36.9
+// @version      37.0
 // @description  Organizes, tracks, and saves categorized media files through a centralized overlay.
 // @author       Xiv
 // @match        *://*/*
@@ -288,7 +288,7 @@
         // fragments, or trailing slashes. Needed for sites where the query
         // string IS the actual content being linked to (e.g. a search-
         // results page), rather than disposable tracking params.
-        LINK_CLEANUP_EXCEPTION_DOMAINS: ['balbums.st'],
+        LINK_CLEANUP_EXCEPTION_DOMAINS: ['balbums.st', 'api.whatsapp.com', 'web.whatsapp.com'],
 
         // Duplicate Link Guard
         // A link is a duplicate when its URL means the same page as one
@@ -8258,7 +8258,8 @@
             // query string IS the content) are kept exactly as pasted —
             // every other domain still gets its query/fragment/trailing
             // slash stripped as before.
-            const hostname = Utils.extractHostname(rawValue);
+            // A link pasted without "https://" must still match the list.
+            const hostname = Utils.extractHostname(/^[a-z][a-z0-9+.-]*:\/\//i.test(rawValue) ? rawValue : `https://${rawValue}`);
             const isCleanupExempt = hostname && CONFIG.LINK_CLEANUP_EXCEPTION_DOMAINS.includes(hostname);
             const normalizedUrl = isCleanupExempt
                 ? rawValue
