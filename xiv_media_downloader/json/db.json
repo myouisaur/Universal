@@ -5263,6 +5263,11 @@
         "u": "https://t.me/mnlteri",
         "t": "Telegram",
         "n": ""
+      },
+      {
+        "u": "https://api.whatsapp.com/send",
+        "t": "WhatsApp",
+        "n": "639624923387"
       }
     ]
   },
