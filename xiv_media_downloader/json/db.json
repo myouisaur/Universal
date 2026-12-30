@@ -5518,6 +5518,11 @@
         "u": "mailto:tiffanylukwork@gmail.com",
         "t": "Email",
         "n": "tiffanylukwork@gmail.com"
+      },
+      {
+        "u": "https://api.whatsapp.com/send?phone=60123856382",
+        "t": "WhatsApp",
+        "n": "60123856382"
       }
     ]
   },
